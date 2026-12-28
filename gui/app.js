@@ -5,6 +5,7 @@
   const $ = (id) => document.getElementById(id);
   const session = document.querySelector('meta[name="gptfree-session"]')?.content || "";
   const HOST_REQUEST_TIMEOUT_MS = 1500;
+  const HOST_COPY_TEXT_MAX = 64 * 1024;
   let hostRequestSeq = 0;
 
   function isAllowedOAuthUrl(raw) {
@@ -29,6 +30,16 @@
   // activation; the returned promise resolves once the host answers or the
   // timeout fires. status: "ok" | "error" (host rejected) | "unsupported"
   // (no host / old Magpie without the method) | "timeout".
+  function copyTextViaHost(text) {
+    if (typeof text !== "string" || !text) {
+      return Promise.resolve({ status: "error", error: "没有可复制的内容" });
+    }
+    if (text.length > HOST_COPY_TEXT_MAX) {
+      return Promise.resolve({ status: "error", error: "内容超过 65536 字符，无法复制" });
+    }
+    return requestHost("text.copy", { text });
+  }
+
   function requestHost(method, params, timeoutMs = HOST_REQUEST_TIMEOUT_MS) {
     if (!hasMagpieHost()) {
       return Promise.resolve({ status: "unsupported", error: "no Magpie host frame" });
@@ -1277,18 +1288,21 @@
         }
       })();
     });
-    $("oauthCopy")?.addEventListener("click", async () => {
+    $("oauthCopy")?.addEventListener("click", () => {
       const url = $("oauthUrlInput")?.value || "";
       if (!url) return;
-      try {
-        await navigator.clipboard.writeText(url);
-        notice("授权链接已复制到剪贴板，可粘贴到任意浏览器或无痕窗口完成登录");
-      } catch {
-        $("oauthUrlInput").focus();
-        $("oauthUrlInput").select();
-        document.execCommand?.("copy");
-        notice("已选中授权链接，请按 Ctrl+C 复制到浏览器打开");
-      }
+      void (async () => {
+        const result = await copyTextViaHost(url);
+        if (result.status === "ok") {
+          notice("授权链接已复制到剪贴板，可粘贴到任意浏览器或无痕窗口完成登录");
+        } else if (result.status === "timeout") {
+          notice("复制授权链接超时，请重试或手动复制授权链接", true);
+        } else if (result.status === "unsupported") {
+          notice("当前 Magpie 版本不支持宿主剪贴板接口，请手动复制授权链接", true);
+        } else {
+          notice("复制授权链接失败：" + (result.error || "未知错误"), true);
+        }
+      })();
     });
     $("oauthSubmitCallback")?.addEventListener("click", async () => {
       const raw = ($("oauthCallbackInput")?.value || "").trim();
@@ -1316,13 +1330,28 @@
       renderOAuthState({ state: "canceled" });
       notice("已取消网页授权");
     });
-    $("copyLogs")?.addEventListener("click", async () => {
-      try {
-        await navigator.clipboard.writeText($("logView").innerText);
-        notice("日志已复制到剪贴板。");
-      } catch {
-        notice("复制失败；请手动选中日志文本。", true);
+    $("copyLogs")?.addEventListener("click", () => {
+      const text = $("logView").innerText || "";
+      if (!text) {
+        notice("暂无可复制的日志。", true);
+        return;
       }
+      if (text.length > HOST_COPY_TEXT_MAX) {
+        notice("日志内容超过 65536 字符，无法复制；请减少日志条数后重试。", true);
+        return;
+      }
+      void (async () => {
+        const result = await copyTextViaHost(text);
+        if (result.status === "ok") {
+          notice("日志已复制到剪贴板。");
+        } else if (result.status === "timeout") {
+          notice("复制日志超时，请重试或手动选中日志文本。", true);
+        } else if (result.status === "unsupported") {
+          notice("当前 Magpie 版本不支持宿主剪贴板接口，请手动选中日志文本。", true);
+        } else {
+          notice("复制日志失败：" + (result.error || "未知错误"), true);
+        }
+      })();
     });
     function refreshOnReturn() {
       loadPendingDraft();
