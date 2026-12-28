@@ -127,7 +127,14 @@ export async function loadGuiApp(options = {}) {
     fetchCalls.push({ path, opts });
     if (typeof options.fetch === "function") {
       const custom = await options.fetch(path, opts);
-      if (custom !== undefined) return custom;
+      if (custom !== undefined) {
+        if (custom && typeof custom.json === "function") return custom;
+        return {
+          ok: custom?.__status ? custom.__status < 400 : true,
+          status: custom?.__status || 200,
+          async json() { return custom; },
+        };
+      }
     }
     const body = options.responses?.[path];
     const data = typeof body === "function" ? body(opts) : (body ?? defaultResponses[path] ?? {});
