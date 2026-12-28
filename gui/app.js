@@ -4,6 +4,70 @@
 (() => {
   const $ = (id) => document.getElementById(id);
   const session = document.querySelector('meta[name="gptfree-session"]')?.content || "";
+  const HOST_REQUEST_TIMEOUT_MS = 1500;
+  let hostRequestSeq = 0;
+
+  function isAllowedOAuthUrl(raw) {
+    try {
+      const parsed = new URL(String(raw || ""));
+      return parsed.protocol === "https:" && parsed.hostname === "auth.openai.com";
+    } catch {
+      return false;
+    }
+  }
+
+  function hasMagpieHost() {
+    try {
+      return typeof window !== "undefined" && !!window.parent && window.parent !== window;
+    } catch {
+      return false;
+    }
+  }
+
+  // A request/response pair over the Magpie plugin-page message channel.
+  // The message is posted synchronously so a click handler keeps user
+  // activation; the returned promise resolves once the host answers or the
+  // timeout fires. status: "ok" | "error" (host rejected) | "unsupported"
+  // (no host / old Magpie without the method) | "timeout".
+  function requestHost(method, params, timeoutMs = HOST_REQUEST_TIMEOUT_MS) {
+    if (!hasMagpieHost()) {
+      return Promise.resolve({ status: "unsupported", error: "no Magpie host frame" });
+    }
+    const id = "gptfree-" + Date.now().toString(36) + "-" + (++hostRequestSeq);
+    return new Promise((resolve) => {
+      let settled = false;
+      let timer = null;
+      function cleanup() {
+        if (timer !== null) { clearTimeout(timer); timer = null; }
+        window.removeEventListener("message", onMessage);
+      }
+      function finish(result) {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        resolve(result);
+      }
+      function onMessage(ev) {
+        if (ev.source !== window.parent) return;
+        const data = ev.data;
+        if (!data || data.magpie !== 1 || data.id !== id) return;
+        if (typeof data.error === "string") {
+          const unsupported = /no such call|unsupported|not supported|unknown method/i.test(data.error);
+          finish({ status: unsupported ? "unsupported" : "error", error: data.error });
+          return;
+        }
+        finish({ status: "ok", result: data.result });
+      }
+      window.addEventListener("message", onMessage);
+      timer = setTimeout(() => finish({ status: "timeout" }), timeoutMs);
+      try {
+        window.parent.postMessage({ magpie: 1, id, method, params }, "*");
+      } catch (err) {
+        finish({ status: "unsupported", error: String(err?.message || err) });
+      }
+    });
+  }
+
   const labels = {
     standard: "邮箱 + 密码 + 2FA",
     mail_link: "附邮箱链接",
@@ -1185,15 +1249,33 @@
       $("oauthCard")?.scrollIntoView({ behavior: "smooth", block: "nearest" });
       void startWebOAuth();
     });
-    $("oauthOpen")?.addEventListener("click", async () => {
-      try {
-        await api("oauth/open", {});
-        notice("已在系统浏览器中打开授权页面");
-      } catch (err) {
-        const url = $("oauthUrlInput")?.value || "";
-        if (url) window.open(url, "_blank", "noopener,noreferrer");
-        notice("请在新打开的页面授权，或点「复制链接」手动打开：" + err.message, true);
+    $("oauthOpen")?.addEventListener("click", () => {
+      const url = $("oauthUrlInput")?.value || "";
+      if (!isAllowedOAuthUrl(url)) {
+        notice("仅允许打开官方 OpenAI 授权页面", true);
+        return;
       }
+      // Post synchronously inside the click so the host sees the user
+      // activation; only fall back to the local service when the host API
+      // is missing or never answers.
+      const hostRequest = requestHost("url.open", { url });
+      void (async () => {
+        const result = await hostRequest;
+        if (result.status === "ok") {
+          notice("已在系统浏览器中打开授权页面");
+          return;
+        }
+        if (result.status === "error") {
+          notice("无法打开授权页面：" + (result.error || "Magpie 拒绝打开"), true);
+          return;
+        }
+        try {
+          await api("oauth/open", {});
+          notice("已在系统浏览器中打开授权页面");
+        } catch (err) {
+          notice("无法打开授权页面：" + err.message + "；可点「复制链接」手动打开", true);
+        }
+      })();
     });
     $("oauthCopy")?.addEventListener("click", async () => {
       const url = $("oauthUrlInput")?.value || "";
