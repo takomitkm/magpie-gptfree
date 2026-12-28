@@ -163,12 +163,13 @@ export async function loadGuiApp(options = {}) {
   };
 
   const windowObj = {
-    parent,
+    parent: options.selfParent ? null : parent,
     addEventListener(type, fn) { addListener(windowListeners, type, fn); },
     removeEventListener(type, fn) { removeListener(windowListeners, type, fn); },
     open(...args) { openedWindows.push(args); return null; },
   };
 
+  if (options.selfParent) windowObj.parent = windowObj;
   const navigator = {
     clipboard: {
       async writeText(text) {
@@ -275,7 +276,7 @@ export async function loadGuiApp(options = {}) {
       dispatchDocument("visibilitychange", {});
     },
     responseFor(route) { return defaultResponses[route]; },
-    setResponse(route, value) { defaultResponses[route] = value; },
+    setResponse(route, value) { defaultResponses[route] = value; if (options.responses) options.responses[route] = value; },
     activeIntervals() {
       return [...timers.values()].filter((t) => t.interval).length;
     },
