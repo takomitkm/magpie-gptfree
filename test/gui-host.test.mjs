@@ -110,3 +110,78 @@ test("url.open ignores responses from another source or with another id", async 
     assert.match(app.element("notice").textContent, /已在系统浏览器中打开授权页面/);
   } finally { await app.cleanup(); }
 });
+
+test("text.copy is used for OAuth link and log copying without native clipboard fallbacks", async () => {
+  const app = await loadGuiApp();
+  try {
+    const source = await (await import("node:fs/promises")).readFile(new URL("../gui/app.js", import.meta.url), "utf8");
+    assert.equal(source.includes("navigator.clipboard"), false);
+    assert.equal(source.includes("execCommand"), false);
+
+    app.element("oauthUrlInput").value = OAUTH_URL;
+    app.click("oauthCopy");
+    assert.equal(app.posted.length, 1);
+    const first = app.posted[0];
+    assert.equal(first.data.method, "text.copy");
+    assert.equal(first.data.params.text, OAUTH_URL);
+    app.dispatchMessage({ magpie: 1, id: first.data.id, result: { ok: true } });
+    await app.flush();
+    assert.match(app.element("notice").textContent, /授权链接已复制到剪贴板/);
+    assert.equal(app.navigator.__copied, null);
+
+    app.element("logView").innerText = "line-1\nline-2";
+    app.click("copyLogs");
+    assert.equal(app.posted.length, 2);
+    const second = app.posted[1];
+    assert.equal(second.data.method, "text.copy");
+    assert.equal(second.data.params.text, "line-1\nline-2");
+    app.dispatchMessage({ magpie: 1, id: second.data.id, result: { ok: true } });
+    await app.flush();
+    assert.match(app.element("notice").textContent, /日志已复制到剪贴板/);
+  } finally { await app.cleanup(); }
+});
+
+test("text.copy reports host errors, focus loss, unsupported hosts and timeouts", async () => {
+  const app = await loadGuiApp();
+  try {
+    app.element("oauthUrlInput").value = OAUTH_URL;
+    app.click("oauthCopy");
+    let sent = app.posted.at(-1);
+    app.dispatchMessage({ magpie: 1, id: sent.data.id, error: "magpie.copy: only on the reader's click or key in the page" });
+    await app.flush();
+    assert.match(app.element("notice").textContent, /复制授权链接失败：magpie\.copy/);
+
+    app.click("oauthCopy");
+    sent = app.posted.at(-1);
+    app.dispatchMessage({ magpie: 1, id: sent.data.id, error: "No such call: text.copy" });
+    await app.flush();
+    assert.match(app.element("notice").textContent, /不支持宿主剪贴板接口/);
+
+    app.click("oauthCopy");
+    await app.advance(1500);
+    assert.match(app.element("notice").textContent, /复制授权链接超时/);
+  } finally { await app.cleanup(); }
+});
+
+test("text.copy rejects empty and oversized text without posting or truncating", async () => {
+  const app = await loadGuiApp();
+  try {
+    app.element("logView").innerText = "";
+    app.click("copyLogs");
+    await app.flush();
+    assert.equal(app.posted.length, 0);
+    assert.match(app.element("notice").textContent, /暂无可复制的日志/);
+
+    app.element("logView").innerText = "x".repeat(65537);
+    app.click("copyLogs");
+    await app.flush();
+    assert.equal(app.posted.length, 0);
+    assert.match(app.element("notice").textContent, /超过 65536 字符/);
+    assert.doesNotMatch(app.element("notice").textContent, /已复制/);
+
+    app.element("logView").innerText = "x".repeat(65536);
+    app.click("copyLogs");
+    assert.equal(app.posted.length, 1);
+    assert.equal(app.posted[0].data.params.text.length, 65536);
+  } finally { await app.cleanup(); }
+});
