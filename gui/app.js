@@ -30,6 +30,17 @@
   // activation; the returned promise resolves once the host answers or the
   // timeout fires. status: "ok" | "error" (host rejected) | "unsupported"
   // (no host / old Magpie without the method) | "timeout".
+  let hostBusy = false;
+  function setHostBusy(next) {
+    const value = Boolean(next);
+    if (hostBusy === value) return;
+    hostBusy = value;
+    if (!hasMagpieHost()) return;
+    try {
+      window.parent.postMessage({ magpie: 1, method: "busy", params: { busy: value } }, "*");
+    } catch {}
+  }
+
   function copyTextViaHost(text) {
     if (typeof text !== "string" || !text) {
       return Promise.resolve({ status: "error", error: "没有可复制的内容" });
@@ -305,8 +316,8 @@
     try {
       let info;
       try { info = await api("status"); }
-      catch (err) { stopPolling(); importRunning = false; notice(err.message, true); return; }
-      if (info.state === "idle") { importRunning = false; return; }
+      catch (err) { stopPolling(); importRunning = false; setHostBusy(false); notice(err.message, true); return; }
+      if (info.state === "idle") { importRunning = false; setHostBusy(false); return; }
       const incoming = info.events || [];
       if (incoming.length && incoming.at(-1).seq < lastSeq) {
         $("events").replaceChildren();
@@ -319,6 +330,7 @@
       importRunning = info.state === "running";
       if (importRunning) {
         setBusy(true);
+        setHostBusy(true);
         if (pageVisible && !polling) polling = setInterval(status, 850);
       }
       $("doneCount").textContent = String(info.done || 0);
@@ -332,6 +344,7 @@
         ({ running: "正在导入", completed: "已完成", canceled: "已取消", error: "导入异常" }[info.state] || "");
       if (info.state !== "running") {
         stopPolling();
+        setHostBusy(false);
         setBusy(false);
         hidden("cancelButton", true);
         hidden("againButton", false);
@@ -394,11 +407,13 @@
         skipInvalid,
         proxy: $("proxyInput").value.trim(),
       });
+      setHostBusy(true);
       $("progressBox").scrollIntoView({ behavior: "smooth", block: "nearest" });
       stopPolling();
       await status();
       notice("已开始 DSH 风格后台 HTTP 批量登录；成功账号将逐个独立同步到 Magpie Providers 供多账号使用");
     } catch (err) {
+      setHostBusy(false);
       setBusy(false);
       hidden("progressBox", true);
       notice(err.message, true);
@@ -407,6 +422,7 @@
   async function cancel() {
     try {
       await api("cancel", {});
+      setHostBusy(false);
       $("cancelButton").disabled = true;
       $("cancelButton").textContent = "正在停止…";
       notice("已请求停止；当前账号的授权操作正在取消");
