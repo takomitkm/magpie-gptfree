@@ -109,6 +109,10 @@
     failed: "授权失败",
   };
   let preview = null, previewSource = "", lastSeq = 0, polling = null, busy = false, poolBusy = false, checkingDraft = false, activeTab = "import";
+  let hostVisible = true;
+  let pageVisible = typeof document !== "undefined" ? !document.hidden : true;
+  let statusInFlight = false;
+  let importRunning = false;
   const jobStates = new Map();
   const rowMessages = new Map();
   // Magpie restarts its plugin host about once an hour (community plugin
@@ -296,51 +300,58 @@
     if (entry.line) jobStates.set(entry.line, entry.state);
   }
   async function status() {
-    let info;
-    try { info = await api("status"); }
-    catch (err) { stopPolling(); notice(err.message, true); return; }
-    if (info.state === "idle") return;
-    const incoming = info.events || [];
-    if (incoming.length && incoming.at(-1).seq < lastSeq) {
-      $("events").replaceChildren();
-      lastSeq = 0;
-    }
-    for (const entry of incoming.filter((event) => event.seq > lastSeq)) addEvent(entry);
-    if (incoming.length) lastSeq = incoming.at(-1).seq;
-    if (preview?.rows) renderPreview(preview.rows);
-    hidden("progressBox", false);
-    if (info.state === "running") {
-      setBusy(true);
-      if (!polling) polling = setInterval(status, 850);
-    }
-    $("doneCount").textContent = String(info.done || 0);
-    $("addedCount").textContent = String(info.result?.added ?? info.added ?? 0);
-    $("reusedCount").textContent = String(info.result?.reused ?? info.reused ?? 0);
-    $("failedCount").textContent = String(info.result?.failed ?? info.failed ?? 0);
-    const percent = Math.round((info.done || 0) / Math.max(1, info.total) * 100);
-    $("progressFill").style.width = percent + "%";
-    $("progressTrack").setAttribute("aria-valuenow", String(percent));
-    $("progressCaption").textContent = (info.done || 0) + " / " + info.total + " · " +
-      ({ running: "正在导入", completed: "已完成", canceled: "已取消", error: "导入异常" }[info.state] || "");
-    if (info.state !== "running") {
-      stopPolling();
-      setBusy(false);
-      hidden("cancelButton", true);
-      hidden("againButton", false);
-      await loadPool();
-      if (activeTab === "stats") await loadStats();
-      if (info.state === "completed") {
-        const added = info.result?.added ?? info.added ?? 0;
-        const failed = info.result?.failed ?? info.failed ?? 0;
-        const skipped = info.result?.invalid ?? 0;
-        const providerCount = info.providerCount ?? added;
-        if (info.providerConnected === true)
-          notice(`导入完成：本次新增/更新 ${added} 个账号（失败 ${failed}${skipped ? `，已跳过错误行 ${skipped}` : ""}），当前已有 ${providerCount} 个账号独立入驻 Magpie Providers`);
-        else if (info.providerConnected === false)
-          notice(info.message || "账号已入池，但连接 Magpie 号池失败；请检查插件状态", true);
-        else
-          notice("批量处理完成，可在「我的账号池」与「额度统计」查看账号与详细状态；没有可用账号时不会连接供应商");
-      } else notice(info.message || "批量导入已停止，未完成的账号可稍后重试", true);
+    if (statusInFlight) return;
+    statusInFlight = true;
+    try {
+      let info;
+      try { info = await api("status"); }
+      catch (err) { stopPolling(); importRunning = false; notice(err.message, true); return; }
+      if (info.state === "idle") { importRunning = false; return; }
+      const incoming = info.events || [];
+      if (incoming.length && incoming.at(-1).seq < lastSeq) {
+        $("events").replaceChildren();
+        lastSeq = 0;
+      }
+      for (const entry of incoming.filter((event) => event.seq > lastSeq)) addEvent(entry);
+      if (incoming.length) lastSeq = incoming.at(-1).seq;
+      if (preview?.rows) renderPreview(preview.rows);
+      hidden("progressBox", false);
+      importRunning = info.state === "running";
+      if (importRunning) {
+        setBusy(true);
+        if (pageVisible && !polling) polling = setInterval(status, 850);
+      }
+      $("doneCount").textContent = String(info.done || 0);
+      $("addedCount").textContent = String(info.result?.added ?? info.added ?? 0);
+      $("reusedCount").textContent = String(info.result?.reused ?? info.reused ?? 0);
+      $("failedCount").textContent = String(info.result?.failed ?? info.failed ?? 0);
+      const percent = Math.round((info.done || 0) / Math.max(1, info.total) * 100);
+      $("progressFill").style.width = percent + "%";
+      $("progressTrack").setAttribute("aria-valuenow", String(percent));
+      $("progressCaption").textContent = (info.done || 0) + " / " + info.total + " · " +
+        ({ running: "正在导入", completed: "已完成", canceled: "已取消", error: "导入异常" }[info.state] || "");
+      if (info.state !== "running") {
+        stopPolling();
+        setBusy(false);
+        hidden("cancelButton", true);
+        hidden("againButton", false);
+        await loadPool();
+        if (activeTab === "stats") await loadStats();
+        if (info.state === "completed") {
+          const added = info.result?.added ?? info.added ?? 0;
+          const failed = info.result?.failed ?? info.failed ?? 0;
+          const skipped = info.result?.invalid ?? 0;
+          const providerCount = info.providerCount ?? added;
+          if (info.providerConnected === true)
+            notice(`导入完成：本次新增/更新 ${added} 个账号（失败 ${failed}${skipped ? `，已跳过错误行 ${skipped}` : ""}），当前已有 ${providerCount} 个账号独立入驻 Magpie Providers`);
+          else if (info.providerConnected === false)
+            notice(info.message || "账号已入池，但连接 Magpie 号池失败；请检查插件状态", true);
+          else
+            notice("批量处理完成，可在「我的账号池」与「额度统计」查看账号与详细状态；没有可用账号时不会连接供应商");
+        } else notice(info.message || "批量导入已停止，未完成的账号可稍后重试", true);
+      }
+    } finally {
+      statusInFlight = false;
     }
   }
   function stopPolling() {
@@ -1165,9 +1176,15 @@
 
     // --- web OAuth sign-in -------------------------------------------------
     let oauthPollTimer = null;
+    let oauthPollInFlight = false;
+    let oauthActive = false;
     let lastDoneOAuthId = "";
     function stopOAuthPoll() {
       if (oauthPollTimer) { clearInterval(oauthPollTimer); oauthPollTimer = null; }
+    }
+    function startOAuthPoll() {
+      if (!oauthActive || !pageVisible || oauthPollTimer) return;
+      oauthPollTimer = setInterval(() => { void pollOAuthStatus(); }, 1200);
     }
     function showOAuthResult(kind, text, showPoolBtn = false) {
       const box = $("oauthResult");
@@ -1179,6 +1196,7 @@
     }
     function renderOAuthState(st) {
       if (!st || st.state === "idle" || st.state === "canceled") {
+        oauthActive = false;
         stopOAuthPoll();
         hidden("oauthBox", true);
         hidden("oauthResult", true);
@@ -1190,6 +1208,7 @@
       if (st.url && $("oauthUrlInput")) $("oauthUrlInput").value = st.url;
       const statusEl = $("oauthStatus");
       if (st.state === "waiting") {
+        oauthActive = true;
         hidden("oauthWaitingArea", false);
         hidden("oauthResult", true);
         if ($("oauthStart")) { $("oauthStart").disabled = false; $("oauthStart").textContent = "重新生成链接"; }
@@ -1199,10 +1218,12 @@
             : "提示：1455 端口被占用或保留。请打开或复制上方链接在浏览器登录后，将跳转后的完整地址粘贴到下方提交。";
         }
       } else if (st.state === "exchanging") {
+        oauthActive = true;
         hidden("oauthWaitingArea", false);
         hidden("oauthResult", true);
         if (statusEl) statusEl.textContent = "已收到授权回调，正在换取令牌、检测剩余生图额度并入池…";
       } else if (st.state === "done") {
+        oauthActive = false;
         stopOAuthPoll();
         hidden("oauthWaitingArea", true);
         if ($("oauthStart")) { $("oauthStart").disabled = false; $("oauthStart").textContent = "继续授权下一个号"; }
@@ -1219,6 +1240,7 @@
           void loadPool();
         }
       } else if (st.state === "failed") {
+        oauthActive = false;
         stopOAuthPoll();
         hidden("oauthWaitingArea", false);
         if ($("oauthStart")) { $("oauthStart").disabled = false; $("oauthStart").textContent = "重新生成链接"; }
@@ -1229,10 +1251,12 @@
       }
     }
     async function pollOAuthStatus() {
+      if (oauthPollInFlight) return;
+      oauthPollInFlight = true;
       try {
         const st = await api("oauth/status");
         renderOAuthState(st);
-      } catch {}
+      } catch {} finally { oauthPollInFlight = false; }
     }
     async function startWebOAuth() {
       const btn = $("oauthStart");
@@ -1243,7 +1267,7 @@
         const st = await api("oauth/start", { proxy });
         renderOAuthState(st);
         stopOAuthPoll();
-        oauthPollTimer = setInterval(() => { void pollOAuthStatus(); }, 1200);
+        if (oauthActive) startOAuthPoll();
         notice("已生成网页授权链接：可点击「打开网页授权」或「复制链接」到浏览器登录");
       } catch (err) {
         if (btn) { btn.disabled = false; btn.textContent = "生成授权链接"; }
@@ -1353,21 +1377,36 @@
         }
       })();
     });
-    function refreshOnReturn() {
+    let lastVisibilityResumeAt = 0;
+    function refreshOnReturn(fromFocus = false) {
+      if (!pageVisible) return;
+      if (fromFocus && Date.now() - lastVisibilityResumeAt < 500) return;
       loadPendingDraft();
-      if (oauthPollTimer) void pollOAuthStatus();
+      if (importRunning) void status();
+      if (oauthActive) { void pollOAuthStatus(); startOAuthPoll(); }
       if (!busy && !poolBusy && Date.now() - lastPoolRefreshAt > 2500) {
         void loadPool();
       }
     }
-    window.addEventListener("focus", refreshOnReturn);
-    document.addEventListener("visibilitychange", () => {
-      if (!document.hidden) refreshOnReturn();
-    });
+    function updatePageVisibility() {
+      const next = hostVisible && !document.hidden;
+      if (next === pageVisible) return;
+      pageVisible = next;
+      if (!pageVisible) {
+        stopPolling();
+        stopOAuthPoll();
+        return;
+      }
+      lastVisibilityResumeAt = Date.now();
+      refreshOnReturn();
+    }
+    window.addEventListener("focus", () => refreshOnReturn(true));
+    document.addEventListener("visibilitychange", updatePageVisibility);
     window.addEventListener("message", (ev) => {
       if (ev.data?.magpie !== 1) return;
-      if (ev.data?.event === "visibility" && ev.data?.data?.visible === true) {
-        refreshOnReturn();
+      if (ev.data?.event === "visibility") {
+        hostVisible = ev.data?.data?.visible !== false;
+        updatePageVisibility();
         return;
       }
       if (ev.data?.event === "action") {
