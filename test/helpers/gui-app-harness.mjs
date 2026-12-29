@@ -55,7 +55,7 @@ function makeElement(tag = "div") {
     replaceChildren(...nodes) { this.children = [...nodes]; },
     querySelector() { return null; },
     querySelectorAll() { return []; },
-    setAttribute() {},
+    setAttribute(name, value) { this._attrs = this._attrs || {}; this._attrs[name] = String(value); },
     removeAttribute() {},
     toggleAttribute() {},
     focus() {},
@@ -129,6 +129,7 @@ export async function loadGuiApp(options = {}) {
       const custom = await options.fetch(path, opts);
       if (custom !== undefined) {
         if (custom && typeof custom.json === "function") return custom;
+        if (custom instanceof Error && custom.__throwInFetch === true) throw custom;
         return {
           ok: custom?.__status ? custom.__status < 400 : true,
           status: custom?.__status || 200,
@@ -283,6 +284,10 @@ export async function loadGuiApp(options = {}) {
     setResponse(route, value) { defaultResponses[route] = value; if (options.responses) options.responses[route] = value; },
     activeIntervals() {
       return [...timers.values()].filter((t) => t.interval).length;
+    },
+    // One-shot timers excluding the host's fixed 1500ms hello timeout.
+    activeTimers() {
+      return [...timers.values()].filter((t) => !t.interval && t.at !== 1001500).length;
     },
     async cleanup() {
       timers.clear();

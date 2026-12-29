@@ -104,20 +104,23 @@ test("confirmed terminal states do not post a busy hint", async () => {
   }
 });
 
-test("a failed status query after a confirmed idle state keeps busy false", async () => {
+test("a confirmed idle stops the poll and a later failure never invents busy", async () => {
   const app = await loadGuiApp({ responses: { status: running } });
   try {
     await app.advance(0);
     assert.deepEqual(busyValues(app), [true]);
-    // Confirmed idle clears busy. The idle early-return leaves the existing
-    // poll interval active, so the next poll can still fail.
+    // Confirmed idle is a settled state: it clears busy, stops the fast poll,
+    // and schedules no retry (there is no task to keep watching).
     app.setResponse("status", { state: "idle" });
     await app.advance(850);
     assert.deepEqual(busyValues(app), [true, false]);
+    assert.equal(app.activeIntervals(), 0);
     const before = statusCalls(app);
+    // A later failing response cannot arrive on its own, and must never
+    // resurrect busy=true; advance well past any stale timer.
     app.setResponse("status", { __status: 500, error: "boom" });
-    await app.advance(850);
-    assert.equal(statusCalls(app), before + 1);
+    await app.advance(8000);
+    assert.equal(statusCalls(app), before);
     assert.deepEqual(busyValues(app), [true, false]);
   } finally { await app.cleanup(); }
 });
@@ -262,19 +265,24 @@ test("reloading the page while the server task runs restores busy, and no parent
   } finally { await app2.cleanup(); }
 });
 
-test("begin sets busy and a failed start clears it", async () => {
+test("begin sets busy and a rejected start clears it only after status confirms idle", async () => {
   const app = await loadGuiApp({
     responses: {
       preview: { count: 1, duplicates: 0, errors: [], rows: [{ line: 1, email: "a***@example.com", format: "standard" }] },
       start: { __status: 422, error: "bad start" },
+      status: { state: "idle" },
     },
   });
   try {
+    await app.advance(0);
     app.element("consent").checked = true;
     app.element("pasteAccounts").value = "a@example.com----pw----SECRET";
     app.click("startButton");
     await app.advance(0);
-    assert.equal(busyMessages(app).length, 0);
+    assert.equal(app.fetchCalls.filter((c) => c.path === "start").length, 1);
+    assert.equal(app.fetchCalls.filter((c) => c.path === "status").length, 2); // boot + confirm
+    assert.deepEqual(busyValues(app), []);
+    assert.equal(app.element("startButton").disabled, false);
     assert.match(app.element("notice").textContent, /bad start/);
   } finally { await app.cleanup(); }
 });
