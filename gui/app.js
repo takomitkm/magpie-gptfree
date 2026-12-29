@@ -132,10 +132,31 @@
     failed: "授权失败",
   };
   let preview = null, previewSource = "", lastSeq = 0, polling = null, busy = false, poolBusy = false, checkingDraft = false, activeTab = "import";
-  let hostVisible = true;
+  let hostVisible = null;
   let pageVisible = typeof document !== "undefined" ? !document.hidden : true;
   let statusInFlight = false;
   let importRunning = false;
+  let cancelRequested = false;
+  // A failed status() means "unknown", not "stopped": keep the last confirmed
+  // state (including the host busy hint) and retry with backoff instead of
+  // silently ending the poll. statusFailures > 0 marks the unknown state.
+  let statusFailures = 0;
+  let statusRetryTimer = null;
+  const STATUS_RETRY_BASE_MS = 2000;
+  const STATUS_RETRY_MAX_MS = 16000;
+
+  // Seed the host-visible state from the bootstrap page (gui/entry.js passes
+  // the authoritative magpie.visible as ?vis= before location.replace). After
+  // the same-frame navigation the service document could have missed the
+  // visibility event that fired while it was loading, so a plain
+  // hostVisible=true default is wrong for a page that was opened hidden.
+  // null stays "unknown": treated as visible until an event says otherwise.
+  function seedHostVisibility() {
+    try {
+      const vis = new URLSearchParams(location.search || "").get("vis");
+      if (vis === "0" || vis === "1") hostVisible = vis === "1";
+    } catch {}
+  }
   const jobStates = new Map();
   const rowMessages = new Map();
   // Magpie restarts its plugin host about once an hour (community plugin
@@ -322,14 +343,124 @@
     if ($("events").children.length > 100) $("events").lastElementChild.remove();
     if (entry.line) jobStates.set(entry.line, entry.state);
   }
+  function clearStatusRetry() {
+    if (statusRetryTimer !== null) { clearTimeout(statusRetryTimer); statusRetryTimer = null; }
+  }
+  // Failed status() means "unknown", not "not running": back off and retry
+  // instead of silently ending the poll. While the page is hidden the retry
+  // is skipped: returning to the page refreshes immediately anyway (the
+  // statusFailures > 0 branch in refreshOnReturn). Armed from status()'s
+  // finally — after statusInFlight is already cleared, so a failed query
+  // never swallows its own retry — and as the "query skipped/errored"
+  // backstop in begin()/recoverStartFailure(). Single-slot timer, so a
+  // re-arm can never stack duplicate retries.
+  function retryStatusLater() {
+    clearStatusRetry();
+    if (!pageVisible) return;
+    const delay = Math.min(STATUS_RETRY_BASE_MS * 2 ** Math.max(0, statusFailures - 1), STATUS_RETRY_MAX_MS);
+    statusRetryTimer = setTimeout(() => { statusRetryTimer = null; void status(); }, delay);
+  }
+  // /api/status reply contract (lib/gui-service.mjs:583-599):
+  //   no job: { state: "idle" } -- no events/total/done keys at all (:591)
+  //   job:    { id, state, mode, total, done, added, reused, failed,
+  //             result: null | { total, added, reused, failed, duplicates,
+  //             invalid }, message: string, providerConnected: null | boolean,
+  //             providerCount: null | number, events: [...] } (:592-599)
+  //   state:  "running" initially (:502/:899), then "completed" | "canceled" |
+  //           "error" (:564/:574/:963/:975); "idle" when there is no job (:591)
+  //   events: job.events (:503/:900) entries are { ...event, seq, at }
+  //           (:535/:940); event carries state, email, line and optionally
+  //           reason/slotTag/accountLabel (lib/importer.mjs:65-122).
+  // A 200 reply that breaks this shape means "unknown", never "task stopped":
+  // parseStatusResponse() rejects it before status() mutates any state.
+  const STATUS_STATES = new Set(["idle", "running", "completed", "canceled", "error"]);
+  const INVALID_STATUS_MESSAGE = "本地服务返回了无效的导入状态响应，正在重试";
+  class InvalidStatusResponse extends Error {
+    constructor() { super(INVALID_STATUS_MESSAGE); this.name = "InvalidStatusResponse"; }
+  }
+  function validateStatusEvents(events) {
+    if (!Array.isArray(events)) throw new InvalidStatusResponse();
+    // eventSeq starts at 1 and increments per pushed event (:504/:535 and
+    // :901/:940); the array is capped at 250 by shifting the oldest entries,
+    // so the surviving window is strictly increasing but need not start at 1
+    // or be contiguous. status() uses the last seq as its replay cursor, so
+    // duplicate/out-of-order/invalid seq values must reject the whole reply.
+    let prevSeq = 0;
+    for (const entry of events) {
+      // Only the fields status() consumes are structural: seq drives the
+      // replay cursor, state is rendered. email/line/reason stay optional
+      // display metadata (addEvent stringifies whatever is there).
+      if (!entry || typeof entry !== "object" || Array.isArray(entry) ||
+          !Number.isSafeInteger(entry.seq) || entry.seq < 1 ||
+          entry.seq <= prevSeq || typeof entry.state !== "string")
+        throw new InvalidStatusResponse();
+      prevSeq = entry.seq;
+    }
+  }
+  function parseStatusResponse(raw) {
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) throw new InvalidStatusResponse();
+    if (!STATUS_STATES.has(raw.state)) throw new InvalidStatusResponse();
+    // The no-job reply omits events entirely; a job reply always includes the
+    // array (possibly empty). Validate events whenever present, and require
+    // the array for non-idle states.
+    if (raw.events !== undefined || raw.state !== "idle") validateStatusEvents(raw.events);
+    // The no-job reply is exactly { state: "idle" } (:591); a job reply always
+    // carries total = draft.count (positive) and done (0..total) which only
+    // grow as onProgress fires (:503/:526). Reject an incomplete 200 instead
+    // of silently displaying 0/0 or treating it as a terminal state.
+    if (raw.state === "idle") {
+      for (const key of Object.keys(raw)) {
+        if (key !== "state") throw new InvalidStatusResponse();
+      }
+      return { state: "idle" };
+    }
+    if (!Number.isSafeInteger(raw.total) || raw.total < 1 ||
+        !Number.isSafeInteger(raw.done) || raw.done < 0 || raw.done > raw.total)
+      throw new InvalidStatusResponse();
+    return raw;
+  }
+  // status() resolves to a token: "skipped" (a query was already in flight,
+  // nothing changed), null (the reply was refused or malformed → unknown, with
+  // backoff armed), or the confirmed state string. begin() relies on this to
+  // recover a failed /api/start without guessing from side-channel flags.
   async function status() {
-    if (statusInFlight) return;
+    if (statusInFlight) return "skipped";
     statusInFlight = true;
+    clearStatusRetry();
+    let needsRetry = false;
+    // A refused query and a malformed HTTP 200 reply both mean the task state
+    // is unknown, not "stopped". Keep the last confirmed importRunning and do
+    // not touch the host busy hint: neither can prove a running task stopped,
+    // and neither may invent busy=true. Stop the fast poll so a dead service
+    // is not hammered and retry with backoff; a later valid status()
+    // re-establishes the poll and busy from the newly confirmed state.
+    const markUnknown = (message) => {
+      statusFailures++;
+      stopPolling();
+      needsRetry = true;
+      notice(message, true);
+    };
     try {
+      let raw;
+      try { raw = await api("status"); }
+      catch (err) { markUnknown(err.message); return null; }
       let info;
-      try { info = await api("status"); }
-      catch (err) { stopPolling(); importRunning = false; setHostBusy(false); notice(err.message, true); return; }
-      if (info.state === "idle") { importRunning = false; setHostBusy(false); return; }
+      try { info = parseStatusResponse(raw); }
+      catch (err) {
+        // Only the validator's typed rejection is "unknown"; any other error
+        // is a real bug and propagates instead of being swallowed.
+        if (!(err instanceof InvalidStatusResponse)) throw err;
+        markUnknown(err.message);
+        return null;
+      }
+      statusFailures = 0;
+      if (info.state === "idle") {
+        // No job on the server: settle the UI exactly like a stopped import.
+        // Idempotent — a repeated idle (or the initial idle at page load)
+        // posts no notice, starts no timer, and leaves draft/preview intact.
+        await finishImportUi({ terminal: false, resetProgress: true });
+        return "idle";
+      }
       const incoming = info.events || [];
       if (incoming.length && incoming.at(-1).seq < lastSeq) {
         $("events").replaceChildren();
@@ -355,13 +486,7 @@
       $("progressCaption").textContent = (info.done || 0) + " / " + info.total + " · " +
         ({ running: "正在导入", completed: "已完成", canceled: "已取消", error: "导入异常" }[info.state] || "");
       if (info.state !== "running") {
-        stopPolling();
-        setHostBusy(false);
-        setBusy(false);
-        hidden("cancelButton", true);
-        hidden("againButton", false);
-        await loadPool();
-        if (activeTab === "stats") await loadStats();
+        await finishImportUi({ terminal: true });
         if (info.state === "completed") {
           const added = info.result?.added ?? info.added ?? 0;
           const failed = info.result?.failed ?? info.failed ?? 0;
@@ -375,13 +500,85 @@
             notice("批量处理完成，可在「我的账号池」与「额度统计」查看账号与详细状态；没有可用账号时不会连接供应商");
         } else notice(info.message || "批量导入已停止，未完成的账号可稍后重试", true);
       }
+      return info.state;
     } finally {
       statusInFlight = false;
+      if (needsRetry) retryStatusLater();
     }
   }
   function stopPolling() {
     if (polling) clearInterval(polling);
     polling = null;
+  }
+  // The progress area, cancel button and busy controls describe the last
+  // import attempt. Clearing them is safe whenever no task is running, but
+  // must never touch preview/pasteAccounts/account data.
+  function resetProgressDisplay() {
+    hidden("progressBox", true);
+    $("progressFill").style.width = "0%";
+    $("progressTrack").setAttribute("aria-valuenow", "0");
+    $("progressCaption").textContent = "准备中…";
+    $("doneCount").textContent = "0";
+    $("addedCount").textContent = "0";
+    $("reusedCount").textContent = "0";
+    $("failedCount").textContent = "0";
+    $("events").replaceChildren();
+    jobStates.clear();
+    lastSeq = 0;
+  }
+  function setCancelButtonUi(stopping = false) {
+    $("cancelButton").disabled = stopping;
+    $("cancelButton").textContent = stopping ? "正在停止…" : "停止导入";
+  }
+  // Shared non-running cleanup for both "idle" (server has no job) and real
+  // terminal states (completed/canceled/error). Terminal-only consequences
+  // (againButton, pool/stats refresh, result notice) stay gated on `terminal`
+  // so an initial idle poll never shows a success/stop notice or refreshes the
+  // pool. Both idle and terminal stop the fast poll: a stopped task has nothing
+  // to watch. `resetProgress` clears the progress area for idle (no terminal
+  // result to keep); terminal states keep their final counters on screen.
+  // None of this touches draft/preview/pasteAccounts or account data.
+  async function finishImportUi({ terminal, resetProgress = false }) {
+    stopPolling();
+    importRunning = false;
+    cancelRequested = false;
+    setHostBusy(false);
+    setBusy(false);
+    hidden("cancelButton", true);
+    setCancelButtonUi(false);
+    hidden("againButton", !terminal);
+    if (resetProgress) resetProgressDisplay();
+    if (!terminal) return;
+    await loadPool();
+    if (activeTab === "stats") await loadStats();
+  }
+  // A failed /api/start does not prove the task never started: the server
+  // creates the running job (state="running") before it answers, so a dropped
+  // connection or timeout can leave a real batch running. Confirm with
+  // /api/status first, then act on the token status() returns. status() already
+  // drives busy, the poll, progress rendering and terminal notices, so begin()
+  // must not re-do any of it or start a second timer.
+  async function recoverStartFailure(startError) {
+    const outcome = await status();
+    if (outcome === "running") return;   // running UI + poll restored by status()
+    if (outcome === "idle") {
+      // Confirmed no task: the UI was just settled, so declare the failure.
+      notice(startError.message, true);
+      return;
+    }
+    if (outcome === "completed" || outcome === "canceled" || outcome === "error") {
+      // status() rendered the real terminal result; keep that meaning but do
+      // not lose the fact that the start request itself failed.
+      notice(`${$("notice").textContent}（启动请求失败：${startError.message}）`, true);
+      return;
+    }
+    // null = unknown (refused/malformed), "skipped" = a query was in flight.
+    // Neither can prove the task is absent, so never clear host busy here.
+    // status() already armed the backoff retry (or will arm it in its finally)
+    // before this notice; for a "skipped" query arm a backstop instead. Either way the backoff keeps
+    // the page from permanently stalling, and the original error is preserved.
+    if (outcome === "skipped") retryStatusLater();
+    notice(`${startError.message}；正在重试确认导入状态`, true);
   }
   async function begin() {
     if (busy || !$("consent").checked) return;
@@ -407,11 +604,15 @@
     setBusy(true);
     jobStates.clear();
     lastSeq = 0;
+    cancelRequested = false;
     $("events").replaceChildren();
     hidden("progressBox", false);
     hidden("againButton", true);
     hidden("cancelButton", false);
+    setCancelButtonUi(false);
     $("progressFill").style.width = "0%";
+    let startOk = false;
+    let followUpState = null;
     try {
       await api("start", {
         mode: "pool",
@@ -419,26 +620,50 @@
         skipInvalid,
         proxy: $("proxyInput").value.trim(),
       });
+      startOk = true;
       setHostBusy(true);
       $("progressBox").scrollIntoView({ behavior: "smooth", block: "nearest" });
       stopPolling();
-      await status();
-      notice("已开始 DSH 风格后台 HTTP 批量登录；成功账号将逐个独立同步到 Magpie Providers 供多账号使用");
+      followUpState = await status();
+      if (followUpState !== null && followUpState !== "skipped") {
+        notice("已开始 DSH 风格后台 HTTP 批量登录；成功账号将逐个独立同步到 Magpie Providers 供多账号使用");
+      }
     } catch (err) {
-      setHostBusy(false);
-      setBusy(false);
-      hidden("progressBox", true);
-      notice(err.message, true);
+      if (startOk) {
+        // The start request was accepted; err came from the follow-up
+        // status()/render, which already handles its own failure state.
+        // Only a status() that was skipped because another query is in flight
+        // needs a backstop retry here.
+        if (followUpState === "skipped") retryStatusLater();
+        return;
+      }
+      await recoverStartFailure(err);
     }
   }
+  // /api/cancel (lib/gui-service.mjs:601-605) only calls controller.abort()
+  // and returns { cancelRequested: true }. The job stays "running" until the
+  // background batch observes the abort and settles to "canceled"/"completed"/
+  // "error". So the request being accepted is NOT a terminal state: keep the
+  // host busy hint until /api/status confirms a terminal state (or idle), and
+  // let the existing 850ms poll / backoff deliver that confirmation.
   async function cancel() {
+    if (cancelRequested) return;
+    cancelRequested = true;
+    $("cancelButton").disabled = true;
+    $("cancelButton").textContent = "正在停止…";
     try {
       await api("cancel", {});
-      setHostBusy(false);
-      $("cancelButton").disabled = true;
-      $("cancelButton").textContent = "正在停止…";
       notice("已请求停止；当前账号的授权操作正在取消");
-    } catch (err) { notice(err.message, true); }
+      // The next status() will observe the real terminal state and clear busy.
+      void status();
+    } catch (err) {
+      // A rejected cancel does not prove the task stopped or kept running;
+      // allow another click and leave the last confirmed busy state untouched.
+      cancelRequested = false;
+      $("cancelButton").disabled = false;
+      $("cancelButton").textContent = "停止导入";
+      notice(err.message, true);
+    }
   }
   function formatTime(iso, prefix = "更新于 ") {
     if (!iso) return "";
@@ -1186,7 +1411,8 @@
       $("fileName").textContent = "文件内容会直接填入下方文本框；若某行格式不对可直接改好后再导入";
       $("pasteAccounts").value = "";
       updateLineCounter();
-      $("cancelButton").textContent = "停止导入"; $("cancelButton").disabled = false;
+      setCancelButtonUi(false);
+      cancelRequested = false;
       setBusy(false);
       $("pasteAccounts").focus();
       notice("文本框已清空，可以继续批量追加下一批账号到同一个号池");
@@ -1435,29 +1661,37 @@
       if (!pageVisible) return;
       if (fromFocus && Date.now() - lastVisibilityResumeAt < 500) return;
       loadPendingDraft();
-      if (importRunning) void status();
+      // importRunning: the last confirmed state. statusFailures > 0: the
+      // state is unknown (the last queries failed) even if the confirmed
+      // one was "not running" — querying once is what ends the unknown.
+      if (importRunning || statusFailures > 0) void status();
       if (oauthActive) { void pollOAuthStatus(); startOAuthPoll(); }
       if (!busy && !poolBusy && Date.now() - lastPoolRefreshAt > 2500) {
         void loadPool();
       }
     }
     function updatePageVisibility() {
-      const next = hostVisible && !document.hidden;
+      // hostVisible null means "never told": stay optimistic until an event
+      // or the seeded ?vis= says otherwise.
+      const next = hostVisible !== false && !document.hidden;
       if (next === pageVisible) return;
       pageVisible = next;
       if (!pageVisible) {
         stopPolling();
         stopOAuthPoll();
+        clearStatusRetry();
         return;
       }
       lastVisibilityResumeAt = Date.now();
       refreshOnReturn();
     }
+    let hostVisibilityEventSeen = false;
     window.addEventListener("focus", () => refreshOnReturn(true));
     document.addEventListener("visibilitychange", updatePageVisibility);
     window.addEventListener("message", (ev) => {
       if (ev.data?.magpie !== 1) return;
       if (ev.data?.event === "visibility") {
+        hostVisibilityEventSeen = true;
         hostVisible = ev.data?.data?.visible !== false;
         updatePageVisibility();
         return;
@@ -1472,6 +1706,25 @@
           $("pasteAccounts").focus();
         }
       }
+    });
+    seedHostVisibility();
+    updatePageVisibility();
+    // The ?vis= seed is a snapshot entry.js took before the same-frame
+    // navigation; the host only posts visibility changes, so a change while
+    // this document was loading is lost here. Now that the listener above is
+    // installed, ask the host for its current visibility with the existing
+    // hello call: the reply is newer than the seed and wins. A reply that
+    // matches the current state leaves updatePageVisibility() a no-op (no
+    // duplicate status, poll or render). Host messages are FIFO and the host
+    // updates p.shown before posting, so an event delivered before the reply
+    // is already reflected in it; ignore the reply once an event has arrived
+    // so an out-of-order reply can never resurrect the older state.
+    void requestHost("hello", {}).then((reply) => {
+      if (reply.status !== "ok" || hostVisibilityEventSeen) return;
+      const visible = reply.result?.visible;
+      if (typeof visible !== "boolean") return;
+      hostVisible = visible;
+      updatePageVisibility();
     });
     if (location.hash === "#action=manage-pool") tab("pool");
     else if (location.hash === "#action=stats") tab("stats");
