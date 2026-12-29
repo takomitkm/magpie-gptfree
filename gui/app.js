@@ -132,10 +132,29 @@
     failed: "授权失败",
   };
   let preview = null, previewSource = "", lastSeq = 0, polling = null, busy = false, poolBusy = false, checkingDraft = false, activeTab = "import";
-  let hostVisible = true;
+  let hostVisible = null;
   let pageVisible = typeof document !== "undefined" ? !document.hidden : true;
   let statusInFlight = false;
   let importRunning = false;
+  // A failed status() means "unknown", not "stopped": keep the last confirmed
+  // state and retry with backoff instead of silently ending the poll.
+  let statusFailures = 0;
+  let statusRetryTimer = null;
+  const STATUS_RETRY_BASE_MS = 2000;
+  const STATUS_RETRY_MAX_MS = 16000;
+
+  // Seed the host-visible state from the bootstrap page (gui/entry.js passes
+  // the authoritative magpie.visible as ?vis= before location.replace). After
+  // the same-frame navigation the service document could have missed the
+  // visibility event that fired while it was loading, so a plain
+  // hostVisible=true default is wrong for a page that was opened hidden.
+  // null stays "unknown": treated as visible until an event says otherwise.
+  function seedHostVisibility() {
+    try {
+      const vis = new URLSearchParams(location.search || "").get("vis");
+      if (vis === "0" || vis === "1") hostVisible = vis === "1";
+    } catch {}
+  }
   const jobStates = new Map();
   const rowMessages = new Map();
   // Magpie restarts its plugin host about once an hour (community plugin
@@ -322,13 +341,40 @@
     if ($("events").children.length > 100) $("events").lastElementChild.remove();
     if (entry.line) jobStates.set(entry.line, entry.state);
   }
+  function clearStatusRetry() {
+    if (statusRetryTimer !== null) { clearTimeout(statusRetryTimer); statusRetryTimer = null; }
+  }
+  // Failed status() means "unknown", not "not running": back off and retry
+  // instead of silently ending the poll. While the page is hidden the retry
+  // is skipped: returning to the page refreshes immediately anyway.
+  function scheduleStatusRetry() {
+    clearStatusRetry();
+    if (statusInFlight || !pageVisible) return;
+    const delay = Math.min(STATUS_RETRY_BASE_MS * 2 ** Math.max(0, statusFailures - 1), STATUS_RETRY_MAX_MS);
+    statusRetryTimer = setTimeout(() => { statusRetryTimer = null; void status(); }, delay);
+  }
   async function status() {
     if (statusInFlight) return;
     statusInFlight = true;
+    clearStatusRetry();
+    let needsRetry = false;
     try {
       let info;
       try { info = await api("status"); }
-      catch (err) { stopPolling(); importRunning = false; setHostBusy(false); notice(err.message, true); return; }
+      catch (err) {
+        // The service refused: the task state is unknown. Keep the last
+        // confirmed importRunning, stop the fast poll so a dead service is
+        // not hammered, and retry with backoff. The busy hint still clears
+        // (it must not linger on an unconfirmed running task), and a later
+        // successful status() re-establishes it.
+        statusFailures++;
+        stopPolling();
+        setHostBusy(false);
+        needsRetry = true;
+        notice(err.message, true);
+        return;
+      }
+      statusFailures = 0;
       if (info.state === "idle") { importRunning = false; setHostBusy(false); return; }
       const incoming = info.events || [];
       if (incoming.length && incoming.at(-1).seq < lastSeq) {
@@ -377,6 +423,7 @@
       }
     } finally {
       statusInFlight = false;
+      if (needsRetry) scheduleStatusRetry();
     }
   }
   function stopPolling() {
@@ -1435,19 +1482,25 @@
       if (!pageVisible) return;
       if (fromFocus && Date.now() - lastVisibilityResumeAt < 500) return;
       loadPendingDraft();
-      if (importRunning) void status();
+      // importRunning: the last confirmed state. statusFailures > 0: the
+      // state is unknown (the last queries failed) even if the confirmed
+      // one was "not running" — querying once is what ends the unknown.
+      if (importRunning || statusFailures > 0) void status();
       if (oauthActive) { void pollOAuthStatus(); startOAuthPoll(); }
       if (!busy && !poolBusy && Date.now() - lastPoolRefreshAt > 2500) {
         void loadPool();
       }
     }
     function updatePageVisibility() {
-      const next = hostVisible && !document.hidden;
+      // hostVisible null means "never told": stay optimistic until an event
+      // or the seeded ?vis= says otherwise.
+      const next = hostVisible !== false && !document.hidden;
       if (next === pageVisible) return;
       pageVisible = next;
       if (!pageVisible) {
         stopPolling();
         stopOAuthPoll();
+        clearStatusRetry();
         return;
       }
       lastVisibilityResumeAt = Date.now();
@@ -1473,6 +1526,8 @@
         }
       }
     });
+    seedHostVisibility();
+    updatePageVisibility();
     if (location.hash === "#action=manage-pool") tab("pool");
     else if (location.hash === "#action=stats") tab("stats");
     else if (location.hash === "#action=batch-import") $("pasteAccounts").focus();

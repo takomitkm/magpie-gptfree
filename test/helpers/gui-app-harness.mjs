@@ -179,7 +179,11 @@ export async function loadGuiApp(options = {}) {
     __copied: null,
   };
 
-  const location = { hash: "", reload() { location.__reloaded = (location.__reloaded || 0) + 1; } };
+  const location = {
+    hash: "",
+    search: options.locationSearch || "",
+    reload() { location.__reloaded = (location.__reloaded || 0) + 1; },
+  };
 
   function schedule(fn, ms, repeat) {
     const id = nextTimer++;
