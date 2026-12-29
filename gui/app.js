@@ -354,26 +354,81 @@
     const delay = Math.min(STATUS_RETRY_BASE_MS * 2 ** Math.max(0, statusFailures - 1), STATUS_RETRY_MAX_MS);
     statusRetryTimer = setTimeout(() => { statusRetryTimer = null; void status(); }, delay);
   }
+  // /api/status reply contract (lib/gui-service.mjs:583-599):
+  //   no job: { state: "idle" } -- no events/total/done keys at all (:591)
+  //   job:    { id, state, mode, total, done, added, reused, failed,
+  //             result: null | { total, added, reused, failed, duplicates,
+  //             invalid }, message: string, providerConnected: null | boolean,
+  //             providerCount: null | number, events: [...] } (:592-599)
+  //   state:  "running" initially (:502/:899), then "completed" | "canceled" |
+  //           "error" (:564/:574/:963/:975); "idle" when there is no job (:591)
+  //   events: job.events (:503/:900) entries are { ...event, seq, at }
+  //           (:535/:940); event carries state, email, line and optionally
+  //           reason/slotTag/accountLabel (lib/importer.mjs:65-122).
+  // A 200 reply that breaks this shape means "unknown", never "task stopped":
+  // parseStatusResponse() rejects it before status() mutates any state.
+  const STATUS_STATES = new Set(["idle", "running", "completed", "canceled", "error"]);
+  const INVALID_STATUS_MESSAGE = "本地服务返回了无效的导入状态响应，正在重试";
+  class InvalidStatusResponse extends Error {
+    constructor() { super(INVALID_STATUS_MESSAGE); this.name = "InvalidStatusResponse"; }
+  }
+  function validateStatusEvents(events) {
+    if (!Array.isArray(events)) throw new InvalidStatusResponse();
+    for (const entry of events) {
+      // Only the fields status() consumes are structural: seq drives the
+      // replay cursor, state is rendered. email/line/reason stay optional
+      // display metadata (addEvent stringifies whatever is there).
+      if (!entry || typeof entry !== "object" || Array.isArray(entry) ||
+          !Number.isFinite(entry.seq) || typeof entry.state !== "string")
+        throw new InvalidStatusResponse();
+    }
+  }
+  function parseStatusResponse(raw) {
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) throw new InvalidStatusResponse();
+    if (!STATUS_STATES.has(raw.state)) throw new InvalidStatusResponse();
+    // The no-job reply omits events entirely; a job reply always includes the
+    // array (possibly empty). Validate events whenever present, and require
+    // the array for non-idle states.
+    if (raw.events !== undefined || raw.state !== "idle") validateStatusEvents(raw.events);
+    if (raw.state === "idle") return { state: "idle" };
+    // total/done only feed display arithmetic (percent/caption). Missing or
+    // non-finite counters default to 0 instead of invalidating a structurally
+    // valid task state or rendering NaN; result/message/provider* are used
+    // with optional chaining / strict comparisons and are safe as-is.
+    return {
+      ...raw,
+      total: Number.isFinite(raw.total) ? raw.total : 0,
+      done: Number.isFinite(raw.done) ? raw.done : 0,
+    };
+  }
   async function status() {
     if (statusInFlight) return;
     statusInFlight = true;
     clearStatusRetry();
     let needsRetry = false;
+    // A refused query and a malformed HTTP 200 reply both mean the task state
+    // is unknown, not "stopped". Keep the last confirmed importRunning and do
+    // not touch the host busy hint: neither can prove a running task stopped,
+    // and neither may invent busy=true. Stop the fast poll so a dead service
+    // is not hammered and retry with backoff; a later valid status()
+    // re-establishes the poll and busy from the newly confirmed state.
+    const markUnknown = (message) => {
+      statusFailures++;
+      stopPolling();
+      needsRetry = true;
+      notice(message, true);
+    };
     try {
+      let raw;
+      try { raw = await api("status"); }
+      catch (err) { markUnknown(err.message); return; }
       let info;
-      try { info = await api("status"); }
+      try { info = parseStatusResponse(raw); }
       catch (err) {
-        // The service refused: the task state is unknown, not "stopped".
-        // Keep the last confirmed importRunning and do not touch the host
-        // busy hint: a failed query cannot prove a running task stopped, and
-        // must not invent busy=true either. Stop the fast poll so a dead
-        // service is not hammered and retry with backoff; a later successful
-        // status() re-establishes the poll and busy from the newly confirmed
-        // state.
-        statusFailures++;
-        stopPolling();
-        needsRetry = true;
-        notice(err.message, true);
+        // Only the validator's typed rejection is "unknown"; any other error
+        // is a real bug and propagates instead of being swallowed.
+        if (!(err instanceof InvalidStatusResponse)) throw err;
+        markUnknown(err.message);
         return;
       }
       statusFailures = 0;

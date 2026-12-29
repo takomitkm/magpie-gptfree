@@ -218,3 +218,24 @@ test("begin keeps busy when the follow-up status query fails", async () => {
     assert.deepEqual(busyValues(app), [true, false]);
   } finally { await app.cleanup(); }
 });
+
+test("a malformed HTTP 200 status reply keeps busy when running and a later completed clears it", async () => {
+  const app = await loadGuiApp({ responses: { status: running } });
+  try {
+    await app.advance(0);
+    assert.deepEqual(busyValues(app), [true]);
+    app.setResponse("status", {});
+    await app.advance(850);
+    // Invalid shape is "unknown": no busy=false and no stopped notice.
+    assert.deepEqual(busyValues(app), [true]);
+    assert.equal(app.activeIntervals(), 0);
+    assert.doesNotMatch(app.element("notice").textContent, /已停止/);
+    assert.match(app.element("notice").textContent, /无效的导入状态响应/);
+    await app.advance(2000); // the retry gets the same invalid shape
+    assert.deepEqual(busyValues(app), [true]);
+    app.setResponse("status", { state: "completed", events: [], total: 2, done: 2, result: { added: 2, failed: 0 } });
+    await app.advance(4000); // second retry succeeds
+    assert.deepEqual(busyValues(app), [true, false]);
+    assert.equal(app.activeIntervals(), 0);
+  } finally { await app.cleanup(); }
+});
