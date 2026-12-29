@@ -5,6 +5,12 @@ import { loadGuiApp } from "./helpers/gui-app-harness.mjs";
 const runningStatus = { state: "running", events: [], total: 2, done: 0 };
 const routes = (app) => app.fetchCalls.map((c) => c.path);
 const statusCalls = (app) => routes(app).filter((r) => r === "status").length;
+const helloMessage = (app) => app.posted.find((m) => m.data?.method === "hello");
+function replyHello(app, result) {
+  const sent = helloMessage(app);
+  assert.ok(sent, "setup posts a hello request");
+  app.dispatchMessage({ magpie: 1, id: sent.data.id, result });
+}
 
 test("hiding the page pauses the 850ms import poll and resuming refreshes once without duplicate timers", async () => {
   const app = await loadGuiApp({ responses: { status: runningStatus } });
@@ -288,4 +294,252 @@ test("repeated resume events during a slow request never overlap status queries"
     assert.equal(statusCalls(app), before + 1);
     assert.equal(app.activeIntervals(), 1);
   } finally { await app.cleanup(); }
+});
+
+test("setup re-reads host visibility with hello after the seed says visible", async () => {
+  const app = await loadGuiApp({ responses: { status: runningStatus }, locationSearch: "?vis=1" });
+  try {
+    await app.advance(0);
+    assert.equal(app.activeIntervals(), 1);
+    const sent = helloMessage(app);
+    assert.ok(sent, "the page asks the host for its current visibility");
+    assert.equal(sent.targetOrigin, "*");
+    assert.equal(sent.data.magpie, 1);
+    assert.ok(sent.data.id);
+    assert.equal(sent.data.method, "hello");
+    // The host became hidden during the same-frame navigation.
+    app.dispatchMessage({ magpie: 1, id: sent.data.id, result: { visible: false } });
+    await app.advance(0);
+    assert.equal(app.activeIntervals(), 0);
+    const before = statusCalls(app);
+    await app.advance(3000);
+    assert.equal(statusCalls(app), before);
+    assert.equal(routes(app).includes("cancel"), false);
+  } finally { await app.cleanup(); }
+});
+
+test("a host that became visible during navigation refreshes and resumes after the hello reply", async () => {
+  const app = await loadGuiApp({ responses: { status: runningStatus }, locationSearch: "?vis=0" });
+  try {
+    await app.advance(0);
+    const boot = statusCalls(app);
+    assert.equal(boot, 1);
+    assert.equal(app.activeIntervals(), 0);
+    replyHello(app, { visible: true });
+    await app.advance(0);
+    assert.equal(statusCalls(app), boot + 1);
+    assert.equal(app.activeIntervals(), 1);
+    await app.advance(850);
+    assert.equal(statusCalls(app), boot + 2);
+  } finally { await app.cleanup(); }
+});
+
+test("visibility events after the hello handshake still pause and resume the poll", async () => {
+  const app = await loadGuiApp({ responses: { status: runningStatus }, locationSearch: "?vis=1" });
+  try {
+    await app.advance(0);
+    replyHello(app, { visible: true });
+    await app.advance(0);
+    assert.equal(app.activeIntervals(), 1);
+    app.dispatchMessage({ magpie: 1, event: "visibility", data: { visible: false } });
+    assert.equal(app.activeIntervals(), 0);
+    const before = statusCalls(app);
+    await app.advance(3000);
+    assert.equal(statusCalls(app), before);
+    app.dispatchMessage({ magpie: 1, event: "visibility", data: { visible: true } });
+    await app.advance(0);
+    assert.equal(statusCalls(app), before + 1);
+    assert.equal(app.activeIntervals(), 1);
+  } finally { await app.cleanup(); }
+});
+
+test("init interleaving: a visibility event before the hello reply is reflected in the reply", async () => {
+  const app = await loadGuiApp({ responses: { status: runningStatus }, locationSearch: "?vis=1" });
+  try {
+    await app.advance(0);
+    assert.equal(app.activeIntervals(), 1);
+    app.dispatchMessage({ magpie: 1, event: "visibility", data: { visible: false } });
+    assert.equal(app.activeIntervals(), 0);
+    // FIFO: the host updated p.shown before posting, so the later reply says hidden too.
+    replyHello(app, { visible: false });
+    await app.advance(0);
+    assert.equal(app.activeIntervals(), 0);
+    const before = statusCalls(app);
+    await app.advance(3000);
+    assert.equal(statusCalls(app), before);
+  } finally { await app.cleanup(); }
+});
+
+test("init interleaving: a visibility event showing the page before the hello reply resumes once", async () => {
+  const app = await loadGuiApp({ responses: { status: runningStatus }, locationSearch: "?vis=0" });
+  try {
+    await app.advance(0);
+    const boot = statusCalls(app);
+    assert.equal(app.activeIntervals(), 0);
+    app.dispatchMessage({ magpie: 1, event: "visibility", data: { visible: true } });
+    await app.advance(0);
+    assert.equal(statusCalls(app), boot + 1);
+    assert.equal(app.activeIntervals(), 1);
+    replyHello(app, { visible: true });
+    await app.advance(0);
+    assert.equal(statusCalls(app), boot + 1);
+    assert.equal(app.activeIntervals(), 1);
+  } finally { await app.cleanup(); }
+});
+
+test("init interleaving: a visibility event after the hello reply is newer and wins", async () => {
+  const app = await loadGuiApp({ responses: { status: runningStatus }, locationSearch: "?vis=0" });
+  try {
+    await app.advance(0);
+    replyHello(app, { visible: false });
+    await app.advance(0);
+    assert.equal(app.activeIntervals(), 0);
+    const before = statusCalls(app);
+    app.dispatchMessage({ magpie: 1, event: "visibility", data: { visible: true } });
+    await app.advance(0);
+    assert.equal(statusCalls(app), before + 1);
+    assert.equal(app.activeIntervals(), 1);
+  } finally { await app.cleanup(); }
+});
+
+test("a hello reply matching the visible seed changes nothing observable", async () => {
+  const events = [{ seq: 1, state: "added", line: 1, email: "a***@example.com" }];
+  const app = await loadGuiApp({
+    responses: { status: { state: "running", events, total: 2, done: 1 } },
+    locationSearch: "?vis=1",
+  });
+  try {
+    await app.advance(0);
+    assert.equal(app.activeIntervals(), 1);
+    assert.equal(app.element("events").children.length, 1);
+    const statusBefore = statusCalls(app);
+    const postedBefore = app.posted.length;
+    replyHello(app, { visible: true });
+    await app.advance(0);
+    assert.equal(statusCalls(app), statusBefore);
+    assert.equal(app.activeIntervals(), 1);
+    assert.equal(app.posted.length, postedBefore);
+    assert.equal(app.element("events").children.length, 1);
+    await app.advance(850);
+    assert.equal(statusCalls(app), statusBefore + 1);
+    assert.equal(app.activeIntervals(), 1);
+    assert.equal(app.element("events").children.length, 1);
+  } finally { await app.cleanup(); }
+});
+
+test("a hello reply matching a hidden seed keeps the page paused without extra queries", async () => {
+  const app = await loadGuiApp({ responses: { status: runningStatus }, locationSearch: "?vis=0" });
+  try {
+    await app.advance(0);
+    const before = statusCalls(app);
+    assert.equal(before, 1);
+    assert.equal(app.activeIntervals(), 0);
+    replyHello(app, { visible: false });
+    await app.advance(0);
+    assert.equal(statusCalls(app), before);
+    assert.equal(app.activeIntervals(), 0);
+    await app.advance(3000);
+    assert.equal(statusCalls(app), before);
+    assert.equal(app.activeIntervals(), 0);
+  } finally { await app.cleanup(); }
+});
+
+test("a hello timeout keeps the ?vis= seed", async () => {
+  const hidden = await loadGuiApp({ responses: { status: runningStatus }, locationSearch: "?vis=0" });
+  try {
+    await hidden.advance(0);
+    const before = statusCalls(hidden);
+    assert.equal(hidden.activeIntervals(), 0);
+    await hidden.advance(1500); // the hello request times out
+    await hidden.advance(3000);
+    assert.equal(statusCalls(hidden), before);
+    assert.equal(hidden.activeIntervals(), 0);
+  } finally { await hidden.cleanup(); }
+
+  const visible = await loadGuiApp({ responses: { status: runningStatus }, locationSearch: "?vis=1" });
+  try {
+    await visible.advance(0);
+    assert.equal(visible.activeIntervals(), 1);
+    await visible.advance(1500); // timeout does not pause a seeded visible page
+    assert.equal(visible.activeIntervals(), 1);
+    const before = statusCalls(visible);
+    await visible.advance(850);
+    assert.equal(statusCalls(visible), before + 1);
+  } finally { await visible.cleanup(); }
+});
+
+test("a hello error or a reply without a boolean visible keeps the ?vis= seed", async () => {
+  const replies = [
+    { error: "No such call: hello" },
+    { result: {} },
+    { result: { visible: "false" } },
+    { result: null },
+  ];
+  for (const reply of replies) {
+    const app = await loadGuiApp({ responses: { status: runningStatus }, locationSearch: "?vis=0" });
+    try {
+      await app.advance(0);
+      const before = statusCalls(app);
+      const sent = helloMessage(app);
+      assert.ok(sent);
+      if (reply.error) app.dispatchMessage({ magpie: 1, id: sent.data.id, error: reply.error });
+      else app.dispatchMessage({ magpie: 1, id: sent.data.id, result: reply.result });
+      await app.advance(0);
+      assert.equal(app.activeIntervals(), 0, JSON.stringify(reply));
+      await app.advance(3000);
+      assert.equal(statusCalls(app), before, JSON.stringify(reply));
+    } finally { await app.cleanup(); }
+  }
+});
+
+test("without a host frame the ?vis= seed still controls visibility", async () => {
+  const app = await loadGuiApp({
+    responses: { status: runningStatus },
+    locationSearch: "?vis=0",
+    selfParent: true,
+  });
+  try {
+    await app.advance(0);
+    assert.equal(app.posted.length, 0);
+    assert.equal(app.activeIntervals(), 0);
+    const before = statusCalls(app);
+    await app.advance(3000);
+    assert.equal(statusCalls(app), before);
+  } finally { await app.cleanup(); }
+});
+
+test("a stale hello reply cannot resurrect a state a later visibility event changed", async () => {
+  // Seed visible, then the host goes hidden and says so; an older hello reply
+  // still saying visible must not bring the poll back.
+  const hidden = await loadGuiApp({ responses: { status: runningStatus }, locationSearch: "?vis=1" });
+  try {
+    await hidden.advance(0);
+    assert.equal(hidden.activeIntervals(), 1);
+    hidden.dispatchMessage({ magpie: 1, event: "visibility", data: { visible: false } });
+    assert.equal(hidden.activeIntervals(), 0);
+    replyHello(hidden, { visible: true });
+    await hidden.advance(0);
+    assert.equal(hidden.activeIntervals(), 0);
+    const before = statusCalls(hidden);
+    await hidden.advance(3000);
+    assert.equal(statusCalls(hidden), before);
+  } finally { await hidden.cleanup(); }
+
+  // Seed hidden, then the host shows the page; a stale hello reply saying
+  // hidden must not pause it again.
+  const visible = await loadGuiApp({ responses: { status: runningStatus }, locationSearch: "?vis=0" });
+  try {
+    await visible.advance(0);
+    const boot = statusCalls(visible);
+    assert.equal(visible.activeIntervals(), 0);
+    visible.dispatchMessage({ magpie: 1, event: "visibility", data: { visible: true } });
+    await visible.advance(0);
+    assert.equal(visible.activeIntervals(), 1);
+    assert.equal(statusCalls(visible), boot + 1);
+    replyHello(visible, { visible: false });
+    await visible.advance(0);
+    assert.equal(visible.activeIntervals(), 1);
+    await visible.advance(850);
+    assert.equal(statusCalls(visible), boot + 2);
+  } finally { await visible.cleanup(); }
 });

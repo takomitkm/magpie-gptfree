@@ -1506,11 +1506,13 @@
       lastVisibilityResumeAt = Date.now();
       refreshOnReturn();
     }
+    let hostVisibilityEventSeen = false;
     window.addEventListener("focus", () => refreshOnReturn(true));
     document.addEventListener("visibilitychange", updatePageVisibility);
     window.addEventListener("message", (ev) => {
       if (ev.data?.magpie !== 1) return;
       if (ev.data?.event === "visibility") {
+        hostVisibilityEventSeen = true;
         hostVisible = ev.data?.data?.visible !== false;
         updatePageVisibility();
         return;
@@ -1528,6 +1530,23 @@
     });
     seedHostVisibility();
     updatePageVisibility();
+    // The ?vis= seed is a snapshot entry.js took before the same-frame
+    // navigation; the host only posts visibility changes, so a change while
+    // this document was loading is lost here. Now that the listener above is
+    // installed, ask the host for its current visibility with the existing
+    // hello call: the reply is newer than the seed and wins. A reply that
+    // matches the current state leaves updatePageVisibility() a no-op (no
+    // duplicate status, poll or render). Host messages are FIFO and the host
+    // updates p.shown before posting, so an event delivered before the reply
+    // is already reflected in it; ignore the reply once an event has arrived
+    // so an out-of-order reply can never resurrect the older state.
+    void requestHost("hello", {}).then((reply) => {
+      if (reply.status !== "ok" || hostVisibilityEventSeen) return;
+      const visible = reply.result?.visible;
+      if (typeof visible !== "boolean") return;
+      hostVisible = visible;
+      updatePageVisibility();
+    });
     if (location.hash === "#action=manage-pool") tab("pool");
     else if (location.hash === "#action=stats") tab("stats");
     else if (location.hash === "#action=batch-import") $("pasteAccounts").focus();
