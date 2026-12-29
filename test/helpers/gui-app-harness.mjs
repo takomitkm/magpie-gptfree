@@ -148,7 +148,7 @@ export async function loadGuiApp(options = {}) {
   const defaultResponses = {
     "draft": { hasDraft: false },
     "accounts": { total: 0, accounts: [], summary: { total: 0, valid: 0, needsRenew: 0 }, quotaStats: {} },
-    "status": { state: "idle", events: [], total: 0, done: 0 },
+    "status": { state: "idle" },
     "oauth/start": {
       state: "waiting", id: "flow-1", url: "https://auth.openai.com/oauth/authorize?client_id=test&state=abc",
       callbackListening: true, redirectUri: "http://localhost:1455/auth/callback",

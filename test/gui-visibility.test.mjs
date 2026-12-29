@@ -572,6 +572,28 @@ test("a malformed HTTP 200 status reply is unknown, never a stopped task", async
     ["event with string seq", { state: "running", events: [{ seq: "1", state: "added" }] }],
     ["event without state", { state: "running", events: [{ seq: 1, line: 1 }] }],
     ["idle with non-array events", { state: "idle", events: "x" }],
+    ["idle with extra keys", { state: "idle", events: [], total: 0, done: 0 }],
+    ["running missing total", { state: "running", events: [], done: 0 }],
+    ["running missing done", { state: "running", events: [], total: 2 }],
+    ["total is a string", { state: "running", events: [], total: "2", done: 0 }],
+    ["total is null", { state: "running", events: [], total: null, done: 0 }],
+    ["total is negative", { state: "running", events: [], total: -1, done: 0 }],
+    ["total is zero", { state: "running", events: [], total: 0, done: 0 }],
+    ["total is NaN", { state: "running", events: [], total: NaN, done: 0 }],
+    ["total is a float", { state: "running", events: [], total: 2.5, done: 0 }],
+    ["done is a string", { state: "running", events: [], total: 2, done: "0" }],
+    ["done is null", { state: "running", events: [], total: 2, done: null }],
+    ["done is negative", { state: "running", events: [], total: 2, done: -1 }],
+    ["done exceeds total", { state: "running", events: [], total: 2, done: 3 }],
+    ["done is NaN", { state: "running", events: [], total: 2, done: NaN }],
+    ["terminated state missing counters", { state: "completed", events: [] }],
+    ["duplicate seq", { state: "running", events: [{ seq: 2, state: "added" }, { seq: 2, state: "failed" }], total: 2, done: 1 }],
+    ["descending seq", { state: "running", events: [{ seq: 2, state: "added" }, { seq: 1, state: "failed" }], total: 2, done: 1 }],
+    ["fractional seq", { state: "running", events: [{ seq: 1.5, state: "added" }], total: 2, done: 0 }],
+    ["negative seq", { state: "running", events: [{ seq: -1, state: "added" }], total: 2, done: 0 }],
+    ["zero seq", { state: "running", events: [{ seq: 0, state: "added" }], total: 2, done: 0 }],
+    ["seq beyond safe integer", { state: "running", events: [{ seq: Number.MAX_SAFE_INTEGER + 1, state: "added" }], total: 2, done: 0 }],
+    ["infinite seq", { state: "running", events: [{ seq: Infinity, state: "added" }], total: 2, done: 0 }],
   ];
   for (const [label, invalid] of invalidReplies) {
     const { app, setStatus } = await loadWithStatusReply(runningStatus);
@@ -678,20 +700,59 @@ test("a full server status payload with events is accepted as valid", async () =
   } finally { await app.cleanup(); }
 });
 
-test("missing or non-finite counters on a valid reply default to 0 without NaN", async () => {
-  for (const payload of [
-    { state: "running", events: [] },
-    { state: "running", events: [], total: "x", done: null },
-  ]) {
+test("legal total/done boundaries and valid event seq windows are accepted", async () => {
+  const validCases = [
+    { payload: { state: "running", events: [], total: 1, done: 0 }, running: true, shown: 0 },
+    { payload: { state: "completed", events: [], total: 1, done: 1, result: { added: 1, failed: 0 } }, running: false, shown: 0 },
+    { payload: { state: "running", events: [{ seq: 1, state: "authorizing" }], total: 2, done: 1 }, running: true, shown: 1 },
+    // The service caps events at 250 by shifting the oldest, so a valid array
+    // can start at a large seq and need not be contiguous.
+    { payload: { state: "running", events: [{ seq: 248, state: "added" }, { seq: 251, state: "failed" }], total: 3, done: 2 }, running: true, shown: 2 },
+    { payload: { state: "running", events: Array.from({ length: 40 }, (_, i) => ({ seq: 1000 + i, state: "added" })), total: 40, done: 40 }, running: true, shown: 40 },
+  ];
+  for (const { payload, running, shown } of validCases) {
     const { app } = await loadWithStatusReply(payload);
     try {
       await app.advance(0);
-      assert.deepEqual(busyValues(app), [true], JSON.stringify(payload));
-      assert.equal(app.element("doneCount").textContent, "0");
-      assert.equal(app.element("progressFill").style.width, "0%");
-      assert.equal(app.element("progressCaption").textContent, "0 / 0 · 正在导入");
-      assert.doesNotMatch(app.element("progressCaption").textContent, /NaN|undefined/);
+      assert.doesNotMatch(app.element("notice").textContent, /无效的导入状态响应/);
+      assert.equal(app.activeIntervals(), running ? 1 : 0);
+      assert.deepEqual(busyValues(app), running ? [true] : []);
+      assert.equal(app.element("events").children.length, shown);
+    } finally { await app.cleanup(); }
+  }
+});
+
+test("event seq validation keeps lastSeq unchanged and never replays events", async () => {
+  const valid = { state: "running", events: [{ seq: 10, state: "added" }], total: 2, done: 1 };
+  const badEvents = [
+    [{ seq: 10, state: "added" }, { seq: 10, state: "failed" }],
+    [{ seq: 10, state: "added" }, { seq: 9, state: "failed" }],
+    [{ seq: 1.5, state: "added" }],
+    [{ seq: -2, state: "added" }],
+    [{ seq: Number.MAX_SAFE_INTEGER + 2, state: "added" }],
+  ];
+  for (const events of badEvents) {
+    const { app, setStatus } = await loadWithStatusReply(valid);
+    try {
+      await app.advance(0);
+      assert.equal(app.element("events").children.length, 1);
+      const before = statusCalls(app);
+      // A malformed events array must be rejected wholesale: no partial
+      // rendering, no change to lastSeq, no busy/terminal mutation.
+      setStatus({ state: "running", events, total: 2, done: 1 });
+      await app.advance(850);
+      assert.equal(statusCalls(app), before + 1);
+      assert.equal(app.element("events").children.length, 1, JSON.stringify(events));
+      assert.deepEqual(busyValues(app), [true], JSON.stringify(events));
+      assert.match(app.element("notice").textContent, /无效的导入状态响应/);
+      assert.equal(app.activeIntervals(), 0);
+      // A later valid response carrying the same seq=10 is not re-rendered,
+      // while a newer seq=11 is added once.
+      setStatus({ state: "running", events: [{ seq: 10, state: "added" }, { seq: 11, state: "failed" }], total: 2, done: 1 });
+      await app.advance(2000);
+      assert.equal(app.element("events").children.length, 2, JSON.stringify(events));
       assert.equal(app.activeIntervals(), 1);
+      assert.deepEqual(busyValues(app), [true], JSON.stringify(events));
     } finally { await app.cleanup(); }
   }
 });

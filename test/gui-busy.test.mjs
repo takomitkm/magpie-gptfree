@@ -34,14 +34,36 @@ test("busy clears on canceled and error terminal states", async () => {
   }
 });
 
-test("busy clears after requesting cancel", async () => {
+test("requesting cancel keeps busy until the server confirms a terminal state", async () => {
   const app = await loadGuiApp({ responses: { status: running } });
   try {
     await app.advance(0);
+    assert.equal(app.fetchCalls.filter((c) => c.path === "cancel").length, 0);
     app.click("cancelButton");
+    // The button gives immediate feedback and cannot be double-clicked, but
+    // /api/cancel only requested an abort — the job may still be running.
+    assert.equal(app.fetchCalls.filter((c) => c.path === "cancel").length, 1);
+    assert.equal(app.element("cancelButton").disabled, true);
+    assert.equal(app.element("cancelButton").textContent, "正在停止…");
     await app.flush();
-    assert.equal(app.fetchCalls.some((c) => c.path === "cancel"), true);
+    assert.match(app.element("notice").textContent, /已请求停止/);
+    assert.deepEqual(busyValues(app), [true]);
+    // Several subsequent polls still see running; busy must never flicker.
+    await app.advance(850);
+    assert.deepEqual(busyValues(app), [true]);
+    await app.advance(850);
+    assert.deepEqual(busyValues(app), [true]);
+    assert.equal(statusCalls(app), 4); // boot + immediate + 2 polls
+    // Now the background batch observes the abort and reports canceled.
+    app.setResponse("status", { state: "canceled", events: [], total: 2, done: 1, message: "导入已取消" });
+    await app.advance(850);
     assert.deepEqual(busyValues(app), [true, false]);
+    assert.equal(app.activeIntervals(), 0);
+    // A confirmed terminal state clears busy exactly once even if a delayed
+    // status retry or poll still fires.
+    await app.advance(2000);
+    assert.deepEqual(busyValues(app), [true, false]);
+    assert.equal(app.element("againButton").classList.contains("hidden"), false);
   } finally { await app.cleanup(); }
 });
 
@@ -89,7 +111,7 @@ test("a failed status query after a confirmed idle state keeps busy false", asyn
     assert.deepEqual(busyValues(app), [true]);
     // Confirmed idle clears busy. The idle early-return leaves the existing
     // poll interval active, so the next poll can still fail.
-    app.setResponse("status", { state: "idle", events: [], total: 0, done: 0 });
+    app.setResponse("status", { state: "idle" });
     await app.advance(850);
     assert.deepEqual(busyValues(app), [true, false]);
     const before = statusCalls(app);
@@ -100,19 +122,79 @@ test("a failed status query after a confirmed idle state keeps busy false", asyn
   } finally { await app.cleanup(); }
 });
 
-test("a failed status query after cancel keeps busy false until a confirmed running state", async () => {
+test("a failed status query after cancel keeps busy true until a confirmed terminal state", async () => {
   const app = await loadGuiApp({ responses: { status: running } });
   try {
     await app.advance(0);
     app.click("cancelButton");
     await app.flush();
-    assert.deepEqual(busyValues(app), [true, false]);
+    assert.deepEqual(busyValues(app), [true]);
     app.setResponse("status", { __status: 500, error: "boom" });
     await app.advance(850);
-    assert.deepEqual(busyValues(app), [true, false]);
-    app.setResponse("status", running);
+    // Unknown, not terminal: busy stays true and the retry is scheduled.
+    assert.deepEqual(busyValues(app), [true]);
     await app.advance(2000);
-    assert.deepEqual(busyValues(app), [true, false, true]);
+    assert.deepEqual(busyValues(app), [true]);
+    app.setResponse("status", { state: "canceled", events: [], total: 2, done: 1, message: "导入已取消" });
+    await app.advance(4000);
+    assert.deepEqual(busyValues(app), [true, false]);
+    assert.equal(app.activeIntervals(), 0);
+  } finally { await app.cleanup(); }
+});
+
+test("repeat clicks on cancel while stopping send only one request and keep busy", async () => {
+  const app = await loadGuiApp({ responses: { status: running } });
+  try {
+    await app.advance(0);
+    for (let i = 0; i < 4; i++) {
+      app.click("cancelButton");
+      await app.flush();
+    }
+    assert.equal(app.fetchCalls.filter((c) => c.path === "cancel").length, 1);
+    assert.equal(app.element("cancelButton").textContent, "正在停止…");
+    assert.deepEqual(busyValues(app), [true]);
+    app.setResponse("status", { state: "canceled", events: [], total: 2, done: 1, message: "导入已取消" });
+    await app.advance(850);
+    assert.deepEqual(busyValues(app), [true, false]);
+  } finally { await app.cleanup(); }
+});
+
+test("cancel failure does not change the confirmed busy state and allows retry", async () => {
+  const app = await loadGuiApp({ responses: { status: running } });
+  try {
+    await app.advance(0);
+    app.setResponse("cancel", { __status: 409, error: "No import in progress" });
+    app.click("cancelButton");
+    await app.flush();
+    assert.deepEqual(busyValues(app), [true]);
+    assert.match(app.element("notice").textContent, /No import in progress/);
+    assert.equal(app.element("cancelButton").disabled, false);
+    assert.equal(app.element("cancelButton").textContent, "停止导入");
+    // Retry succeeds; busy is still held until status confirms cancellation.
+    app.setResponse("cancel", { cancelRequested: true });
+    app.click("cancelButton");
+    await app.flush();
+    assert.equal(app.fetchCalls.filter((c) => c.path === "cancel").length, 2);
+    assert.deepEqual(busyValues(app), [true]);
+    app.setResponse("status", { state: "canceled", events: [], total: 2, done: 1, message: "导入已取消" });
+    await app.advance(850);
+    assert.deepEqual(busyValues(app), [true, false]);
+  } finally { await app.cleanup(); }
+});
+
+test("cancel race: a completed background batch is authoritative over the cancel request", async () => {
+  const app = await loadGuiApp({ responses: { status: running } });
+  try {
+    await app.advance(0);
+    app.click("cancelButton");
+    await app.flush();
+    assert.deepEqual(busyValues(app), [true]);
+    // The abort arrived after the batch had already finished.
+    app.setResponse("status", { state: "completed", events: [], total: 2, done: 2, result: { added: 2, failed: 0 } });
+    await app.advance(850);
+    assert.deepEqual(busyValues(app), [true, false]);
+    assert.match(app.element("notice").textContent, /批量处理完成/);
+    assert.equal(app.activeIntervals(), 0);
   } finally { await app.cleanup(); }
 });
 
@@ -125,9 +207,14 @@ test("a successful terminal status after failures clears busy", async () => {
       app.setResponse("status", { __status: 500, error: "boom" });
       await app.advance(850);
       assert.deepEqual(busyValues(app), [true], state);
-      app.setResponse("status", { state, events: [], total: 2, done: 1, result: { added: 1, failed: 0 }, message: "stopped" });
+      const before = statusCalls(app);
+      app.setResponse("status", state === "idle"
+        ? { state: "idle" }
+        : { state, events: [], total: 2, done: 1, result: { added: 1, failed: 0 }, message: "stopped" });
       await app.advance(2000);
+      assert.equal(statusCalls(app), before + 1, state);
       assert.deepEqual(busyValues(app), [true, false], state);
+      assert.equal(app.activeIntervals(), 0, state);
     } finally { await app.cleanup(); }
   }
 });
@@ -196,7 +283,7 @@ test("begin keeps busy when the follow-up status query fails", async () => {
   const preview = { count: 1, duplicates: 0, errors: [], rows: [{ line: 1, email: "a***@example.com", format: "standard" }] };
   const app = await loadGuiApp({
     responses: {
-      status: { state: "idle", events: [], total: 0, done: 0 },
+      status: { state: "idle" },
       preview,
       start: { ok: true },
     },
@@ -215,7 +302,9 @@ test("begin keeps busy when the follow-up status query fails", async () => {
     assert.deepEqual(busyValues(app), [true]);
     app.setResponse("status", { state: "completed", events: [], total: 1, done: 1, result: { added: 1, failed: 0 } });
     await app.advance(2000);
+    assert.equal(app.fetchCalls.filter((c) => c.path === "status").length, 3);
     assert.deepEqual(busyValues(app), [true, false]);
+    assert.equal(app.activeIntervals(), 0);
   } finally { await app.cleanup(); }
 });
 

@@ -136,6 +136,7 @@
   let pageVisible = typeof document !== "undefined" ? !document.hidden : true;
   let statusInFlight = false;
   let importRunning = false;
+  let cancelRequested = false;
   // A failed status() means "unknown", not "stopped": keep the last confirmed
   // state (including the host busy hint) and retry with backoff instead of
   // silently ending the poll. statusFailures > 0 marks the unknown state.
@@ -374,13 +375,21 @@
   }
   function validateStatusEvents(events) {
     if (!Array.isArray(events)) throw new InvalidStatusResponse();
+    // eventSeq starts at 1 and increments per pushed event (:504/:535 and
+    // :901/:940); the array is capped at 250 by shifting the oldest entries,
+    // so the surviving window is strictly increasing but need not start at 1
+    // or be contiguous. status() uses the last seq as its replay cursor, so
+    // duplicate/out-of-order/invalid seq values must reject the whole reply.
+    let prevSeq = 0;
     for (const entry of events) {
       // Only the fields status() consumes are structural: seq drives the
       // replay cursor, state is rendered. email/line/reason stay optional
       // display metadata (addEvent stringifies whatever is there).
       if (!entry || typeof entry !== "object" || Array.isArray(entry) ||
-          !Number.isFinite(entry.seq) || typeof entry.state !== "string")
+          !Number.isSafeInteger(entry.seq) || entry.seq < 1 ||
+          entry.seq <= prevSeq || typeof entry.state !== "string")
         throw new InvalidStatusResponse();
+      prevSeq = entry.seq;
     }
   }
   function parseStatusResponse(raw) {
@@ -390,16 +399,20 @@
     // array (possibly empty). Validate events whenever present, and require
     // the array for non-idle states.
     if (raw.events !== undefined || raw.state !== "idle") validateStatusEvents(raw.events);
-    if (raw.state === "idle") return { state: "idle" };
-    // total/done only feed display arithmetic (percent/caption). Missing or
-    // non-finite counters default to 0 instead of invalidating a structurally
-    // valid task state or rendering NaN; result/message/provider* are used
-    // with optional chaining / strict comparisons and are safe as-is.
-    return {
-      ...raw,
-      total: Number.isFinite(raw.total) ? raw.total : 0,
-      done: Number.isFinite(raw.done) ? raw.done : 0,
-    };
+    // The no-job reply is exactly { state: "idle" } (:591); a job reply always
+    // carries total = draft.count (positive) and done (0..total) which only
+    // grow as onProgress fires (:503/:526). Reject an incomplete 200 instead
+    // of silently displaying 0/0 or treating it as a terminal state.
+    if (raw.state === "idle") {
+      for (const key of Object.keys(raw)) {
+        if (key !== "state") throw new InvalidStatusResponse();
+      }
+      return { state: "idle" };
+    }
+    if (!Number.isSafeInteger(raw.total) || raw.total < 1 ||
+        !Number.isSafeInteger(raw.done) || raw.done < 0 || raw.done > raw.total)
+      throw new InvalidStatusResponse();
+    return raw;
   }
   async function status() {
     if (statusInFlight) return;
@@ -432,7 +445,12 @@
         return;
       }
       statusFailures = 0;
-      if (info.state === "idle") { importRunning = false; setHostBusy(false); return; }
+      if (info.state === "idle") {
+        importRunning = false;
+        cancelRequested = false;
+        setHostBusy(false);
+        return;
+      }
       const incoming = info.events || [];
       if (incoming.length && incoming.at(-1).seq < lastSeq) {
         $("events").replaceChildren();
@@ -459,6 +477,7 @@
         ({ running: "正在导入", completed: "已完成", canceled: "已取消", error: "导入异常" }[info.state] || "");
       if (info.state !== "running") {
         stopPolling();
+        cancelRequested = false;
         setHostBusy(false);
         setBusy(false);
         hidden("cancelButton", true);
@@ -511,6 +530,7 @@
     setBusy(true);
     jobStates.clear();
     lastSeq = 0;
+    cancelRequested = false;
     $("events").replaceChildren();
     hidden("progressBox", false);
     hidden("againButton", true);
@@ -529,20 +549,37 @@
       await status();
       notice("已开始 DSH 风格后台 HTTP 批量登录；成功账号将逐个独立同步到 Magpie Providers 供多账号使用");
     } catch (err) {
+      cancelRequested = false;
       setHostBusy(false);
       setBusy(false);
       hidden("progressBox", true);
       notice(err.message, true);
     }
   }
+  // /api/cancel (lib/gui-service.mjs:601-605) only calls controller.abort()
+  // and returns { cancelRequested: true }. The job stays "running" until the
+  // background batch observes the abort and settles to "canceled"/"completed"/
+  // "error". So the request being accepted is NOT a terminal state: keep the
+  // host busy hint until /api/status confirms a terminal state (or idle), and
+  // let the existing 850ms poll / backoff deliver that confirmation.
   async function cancel() {
+    if (cancelRequested) return;
+    cancelRequested = true;
+    $("cancelButton").disabled = true;
+    $("cancelButton").textContent = "正在停止…";
     try {
       await api("cancel", {});
-      setHostBusy(false);
-      $("cancelButton").disabled = true;
-      $("cancelButton").textContent = "正在停止…";
       notice("已请求停止；当前账号的授权操作正在取消");
-    } catch (err) { notice(err.message, true); }
+      // The next status() will observe the real terminal state and clear busy.
+      void status();
+    } catch (err) {
+      // A rejected cancel does not prove the task stopped or kept running;
+      // allow another click and leave the last confirmed busy state untouched.
+      cancelRequested = false;
+      $("cancelButton").disabled = false;
+      $("cancelButton").textContent = "停止导入";
+      notice(err.message, true);
+    }
   }
   function formatTime(iso, prefix = "更新于 ") {
     if (!iso) return "";
@@ -1291,6 +1328,7 @@
       $("pasteAccounts").value = "";
       updateLineCounter();
       $("cancelButton").textContent = "停止导入"; $("cancelButton").disabled = false;
+      cancelRequested = false;
       setBusy(false);
       $("pasteAccounts").focus();
       notice("文本框已清空，可以继续批量追加下一批账号到同一个号池");
