@@ -137,7 +137,8 @@
   let statusInFlight = false;
   let importRunning = false;
   // A failed status() means "unknown", not "stopped": keep the last confirmed
-  // state and retry with backoff instead of silently ending the poll.
+  // state (including the host busy hint) and retry with backoff instead of
+  // silently ending the poll. statusFailures > 0 marks the unknown state.
   let statusFailures = 0;
   let statusRetryTimer = null;
   const STATUS_RETRY_BASE_MS = 2000;
@@ -362,14 +363,15 @@
       let info;
       try { info = await api("status"); }
       catch (err) {
-        // The service refused: the task state is unknown. Keep the last
-        // confirmed importRunning, stop the fast poll so a dead service is
-        // not hammered, and retry with backoff. The busy hint still clears
-        // (it must not linger on an unconfirmed running task), and a later
-        // successful status() re-establishes it.
+        // The service refused: the task state is unknown, not "stopped".
+        // Keep the last confirmed importRunning and do not touch the host
+        // busy hint: a failed query cannot prove a running task stopped, and
+        // must not invent busy=true either. Stop the fast poll so a dead
+        // service is not hammered and retry with backoff; a later successful
+        // status() re-establishes the poll and busy from the newly confirmed
+        // state.
         statusFailures++;
         stopPolling();
-        setHostBusy(false);
         needsRetry = true;
         notice(err.message, true);
         return;
