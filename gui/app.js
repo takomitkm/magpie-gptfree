@@ -1361,17 +1361,18 @@
     });
     $("oauthCopy")?.addEventListener("click", () => {
       const url = $("oauthUrlInput")?.value || "";
-      if (!url) return;
+      if (!url) {
+        notice("尚无授权链接，请先生成授权链接", true);
+        return;
+      }
       void (async () => {
         const result = await copyTextViaHost(url);
         if (result.status === "ok") {
           notice("授权链接已复制到剪贴板，可粘贴到任意浏览器或无痕窗口完成登录");
         } else if (result.status === "timeout") {
           notice("复制授权链接超时，请重试或手动复制授权链接", true);
-        } else if (result.status === "unsupported") {
-          notice("当前 Magpie 版本不支持宿主剪贴板接口，请手动复制授权链接", true);
         } else {
-          notice("复制授权链接失败：" + (result.error || "未知错误"), true);
+          notice("复制授权链接失败：" + (result.error || "宿主拒绝写入剪贴板") + "；可手动选中链接复制", true);
         }
       })();
     });
@@ -1401,6 +1402,7 @@
       renderOAuthState({ state: "canceled" });
       notice("已取消网页授权");
     });
+    let copyLogsPending = false;
     $("copyLogs")?.addEventListener("click", () => {
       const text = $("logView").innerText || "";
       if (!text) {
@@ -1411,16 +1413,20 @@
         notice("日志内容超过 65536 字符，无法复制；请减少日志条数后重试。", true);
         return;
       }
+      if (copyLogsPending) return;
+      copyLogsPending = true;
       void (async () => {
-        const result = await copyTextViaHost(text);
-        if (result.status === "ok") {
-          notice("日志已复制到剪贴板。");
-        } else if (result.status === "timeout") {
-          notice("复制日志超时，请重试或手动选中日志文本。", true);
-        } else if (result.status === "unsupported") {
-          notice("当前 Magpie 版本不支持宿主剪贴板接口，请手动选中日志文本。", true);
-        } else {
-          notice("复制日志失败：" + (result.error || "未知错误"), true);
+        try {
+          const result = await copyTextViaHost(text);
+          if (result.status === "ok") {
+            notice("日志已复制到剪贴板。");
+          } else if (result.status === "timeout") {
+            notice("复制日志超时，请重试或手动选中日志文本。", true);
+          } else {
+            notice("复制日志失败：" + (result.error || "宿主拒绝写入剪贴板") + "；可手动选中日志文本复制。", true);
+          }
+        } finally {
+          copyLogsPending = false;
         }
       })();
     });

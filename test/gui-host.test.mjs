@@ -217,7 +217,7 @@ test("text.copy is used for OAuth link and log copying without native clipboard 
   } finally { await app.cleanup(); }
 });
 
-test("text.copy reports host errors, focus loss, unsupported hosts and timeouts", async () => {
+test("text.copy reports host errors, focus loss, timeouts, and never a legacy fallback", async () => {
   const app = await loadGuiApp();
   try {
     app.element("oauthUrlInput").value = OAUTH_URL;
@@ -226,16 +226,48 @@ test("text.copy reports host errors, focus loss, unsupported hosts and timeouts"
     app.dispatchMessage({ magpie: 1, id: sent.data.id, error: "magpie.copy: only on the reader's click or key in the page" });
     await app.flush();
     assert.match(app.element("notice").textContent, /复制授权链接失败：magpie\.copy/);
+    assert.equal(app.navigator.__copied, null);
 
+    // A host that reports it has no such method is still just a failure:
+    // no navigator.clipboard fallback, no false success.
     app.click("oauthCopy");
     sent = app.posted.at(-1);
     app.dispatchMessage({ magpie: 1, id: sent.data.id, error: "No such call: text.copy" });
     await app.flush();
-    assert.match(app.element("notice").textContent, /不支持宿主剪贴板接口/);
+    assert.match(app.element("notice").textContent, /复制授权链接失败：No such call/);
+    assert.equal(app.navigator.__copied, null);
+    assert.doesNotMatch(app.element("notice").textContent, /已复制/);
 
     app.click("oauthCopy");
     await app.advance(1500);
     assert.match(app.element("notice").textContent, /复制授权链接超时/);
+    assert.equal(app.navigator.__copied, null);
+  } finally { await app.cleanup(); }
+});
+
+test("text.copy ignores late, duplicated, and foreign-id receipts", async () => {
+  const app = await loadGuiApp();
+  try {
+    app.element("oauthUrlInput").value = OAUTH_URL;
+    app.click("oauthCopy");
+    const sent = app.posted.at(-1);
+    // A receipt for another request id is not ours.
+    app.dispatchMessage({ magpie: 1, id: "gptfree-elsewhere", result: { ok: true } });
+    await app.flush();
+    assert.doesNotMatch(app.element("notice").textContent, /已复制到剪贴板/);
+    // Our success resolves once.
+    app.dispatchMessage({ magpie: 1, id: sent.data.id, result: { ok: true } });
+    await app.flush();
+    assert.match(app.element("notice").textContent, /授权链接已复制到剪贴板/);
+    // A duplicate of the same receipt must not re-report success.
+    app.dispatchMessage({ magpie: 1, id: sent.data.id, result: { ok: true } });
+    await app.advance(3000);
+    assert.equal(app.posted.length, 1);
+    // A late error after success cannot turn the notice into a failure.
+    app.dispatchMessage({ magpie: 1, id: sent.data.id, error: "magpie.copy: the clipboard refused it" });
+    await app.advance(3000);
+    assert.match(app.element("notice").textContent, /授权链接已复制到剪贴板/);
+    assert.doesNotMatch(app.element("notice").textContent, /失败/);
   } finally { await app.cleanup(); }
 });
 
