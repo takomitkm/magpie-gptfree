@@ -51,7 +51,7 @@ test("url.open falls back once when an older Magpie reports no such call", async
   } finally { await app.cleanup(); }
 });
 
-test("url.open timeout falls back once and ignores a late response", async () => {
+test("url.open timeout does not fall back and a late success is ignored", async () => {
   const app = await loadGuiApp();
   try {
     app.element("oauthUrlInput").value = OAUTH_URL;
@@ -59,12 +59,88 @@ test("url.open timeout falls back once and ignores a late response", async () =>
     const sent = app.posted[0];
     assert.equal(routes(app).includes("oauth/open"), false);
     await app.advance(1500);
-    assert.equal(routes(app).filter((r) => r === "oauth/open").length, 1);
-    // A late host success cannot trigger a second open.
+    // A pure timeout is not proof the host did not open the page: the
+    // local opener must NOT run (it could open the page a second time).
+    assert.equal(routes(app).filter((r) => r === "oauth/open").length, 0);
+    assert.equal(app.posted.length, 1);
+    assert.match(app.element("notice").textContent, /超时/);
+    assert.doesNotMatch(app.element("notice").textContent, /已在系统浏览器中打开授权页面/);
+    // A late host success must not trigger a second open either.
     app.dispatchMessage({ magpie: 1, id: sent.data.id, result: { ok: true } });
     await app.advance(5000);
-    assert.equal(routes(app).filter((r) => r === "oauth/open").length, 1);
+    assert.equal(routes(app).filter((r) => r === "oauth/open").length, 0);
     assert.equal(app.posted.length, 1);
+    assert.doesNotMatch(app.element("notice").textContent, /已在系统浏览器中打开授权页面/);
+  } finally { await app.cleanup(); }
+});
+
+test("url.open timeout then a late host error is ignored and never opens twice", async () => {
+  const app = await loadGuiApp();
+  try {
+    app.element("oauthUrlInput").value = OAUTH_URL;
+    app.click("oauthOpen");
+    const sent = app.posted[0];
+    await app.advance(1500);
+    app.dispatchMessage({ magpie: 1, id: sent.data.id, error: "magpie.open: only while seen" });
+    await app.advance(1000);
+    assert.equal(routes(app).filter((r) => r === "oauth/open").length, 0);
+    assert.equal(app.posted.length, 1);
+    assert.match(app.element("notice").textContent, /超时/);
+    assert.doesNotMatch(app.element("notice").textContent, /已在系统浏览器中打开授权页面/);
+  } finally { await app.cleanup(); }
+});
+
+test("url.open timeout after the host already opened the page never opens it again", async () => {
+  const app = await loadGuiApp();
+  try {
+    app.element("oauthUrlInput").value = OAUTH_URL;
+    app.click("oauthOpen");
+    const sent = app.posted[0];
+    // The host side opened the browser (one url.open was enough) but its
+    // receipt never arrives. The page must not run the local opener.
+    await app.advance(1500);
+    assert.equal(routes(app).filter((r) => r === "oauth/open").length, 0);
+    assert.equal(app.posted.length, 1);
+    // The reader is told the result is unknown and may retry by hand.
+    assert.match(app.element("notice").textContent, /无法确认|超时/);
+  } finally { await app.cleanup(); }
+});
+
+test("url.open repeated clicks while a request is pending do not open concurrently", async () => {
+  const app = await loadGuiApp();
+  try {
+    app.element("oauthUrlInput").value = OAUTH_URL;
+    app.click("oauthOpen");
+    const sent = app.posted[0];
+    // A second click while the first request is still pending must not
+    // post another url.open.
+    app.click("oauthOpen");
+    assert.equal(app.posted.length, 1);
+    app.dispatchMessage({ magpie: 1, id: sent.data.id, result: { ok: true } });
+    await app.flush();
+    assert.match(app.element("notice").textContent, /已在系统浏览器中打开授权页面/);
+    // After the first request settled, a fresh click is a new, allowed
+    // user action (the manual retry path after a timeout).
+    app.click("oauthOpen");
+    assert.equal(app.posted.length, 2);
+    app.dispatchMessage({ magpie: 1, id: app.posted[1].data.id, result: { ok: true } });
+    await app.flush();
+    assert.equal(routes(app).filter((r) => r === "oauth/open").length, 0);
+  } finally { await app.cleanup(); }
+});
+
+test("url.open falls back on the localized no-such-call reply", async () => {
+  const app = await loadGuiApp();
+  try {
+    app.element("oauthUrlInput").value = OAUTH_URL;
+    for (const error of ["没有这个调用：url.open", "沒有這個呼叫：url.open", "そのような呼び出しはありません：url.open", "Kein solcher Aufruf: url.open", "없는 호출이에요: url.open"]) {
+      app.click("oauthOpen");
+      const sent = app.posted.at(-1);
+      app.dispatchMessage({ magpie: 1, id: sent.data.id, error });
+      await app.flush();
+    }
+    assert.equal(routes(app).filter((r) => r === "oauth/open").length, 5);
+    assert.match(app.element("notice").textContent, /已在系统浏览器中打开授权页面/);
   } finally { await app.cleanup(); }
 });
 

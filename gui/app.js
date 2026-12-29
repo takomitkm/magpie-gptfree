@@ -25,6 +25,18 @@
     }
   }
 
+  // The host answers a method it does not have in the window's language:
+  // "No such call: url.open", "没有这个调用：url.open", … Only that (or a
+  // message that plainly says the method is unknown) means the local
+  // opener is a safe fallback. A bare "unsupported"/"not supported" is
+  // NOT taken as proof the method is missing: a host can reject a request
+  // for another reason with such wording, and falling back then could
+  // open the page twice.
+  function isUnsupportedMethodError(message) {
+    const msg = String(message || "");
+    return /(?:no such call|unknown method|unsupported method|method not supported|not supported method)|没有这个调用|沒有這個呼叫|そのような呼び出しはありません|kein solcher aufruf|없는 호출이에요/i.test(msg);
+  }
+
   // A request/response pair over the Magpie plugin-page message channel.
   // The message is posted synchronously so a click handler keeps user
   // activation; the returned promise resolves once the host answers or the
@@ -74,7 +86,7 @@
         const data = ev.data;
         if (!data || data.magpie !== 1 || data.id !== id) return;
         if (typeof data.error === "string") {
-          const unsupported = /no such call|unsupported|not supported|unknown method/i.test(data.error);
+          const unsupported = isUnsupportedMethodError(data.error);
           finish({ status: unsupported ? "unsupported" : "error", error: data.error });
           return;
         }
@@ -1194,6 +1206,7 @@
     let oauthPollTimer = null;
     let oauthPollInFlight = false;
     let oauthActive = false;
+    let oauthOpenPending = false;
     let lastDoneOAuthId = "";
     function stopOAuthPoll() {
       if (oauthPollTimer) { clearInterval(oauthPollTimer); oauthPollTimer = null; }
@@ -1306,25 +1319,43 @@
         notice("仅允许打开官方 OpenAI 授权页面", true);
         return;
       }
+      // One request at a time: a click while one is still pending must not
+      // post another url.open, or the host could open the page twice.
+      if (oauthOpenPending) return;
+      oauthOpenPending = true;
       // Post synchronously inside the click so the host sees the user
-      // activation; only fall back to the local service when the host API
-      // is missing or never answers.
+      // activation; nothing is awaited before the post. Only fall back
+      // when the host is missing or answers that it has no such method —
+      // a timeout is never treated as "not executed".
       const hostRequest = requestHost("url.open", { url });
       void (async () => {
-        const result = await hostRequest;
-        if (result.status === "ok") {
-          notice("已在系统浏览器中打开授权页面");
-          return;
-        }
-        if (result.status === "error") {
-          notice("无法打开授权页面：" + (result.error || "Magpie 拒绝打开"), true);
-          return;
-        }
         try {
-          await api("oauth/open", {});
-          notice("已在系统浏览器中打开授权页面");
-        } catch (err) {
-          notice("无法打开授权页面：" + err.message + "；可点「复制链接」手动打开", true);
+          const result = await hostRequest;
+          if (result.status === "ok") {
+            notice("已在系统浏览器中打开授权页面");
+            return;
+          }
+          if (result.status === "error") {
+            notice("无法打开授权页面：" + (result.error || "Magpie 拒绝打开"), true);
+            return;
+          }
+          if (result.status === "timeout") {
+            // The host may have opened the page but lost or delayed the
+            // receipt; an automatic fallback could open it twice. The
+            // result is unknown: say so, and let the reader retry with
+            // another click of the same button.
+            notice("宿主响应超时，无法确认授权页面是否已在浏览器打开；若未打开，请再次点击「打开网页授权」重试", true);
+            return;
+          }
+          // unsupported: no host frame, or the host has no such method.
+          try {
+            await api("oauth/open", {});
+            notice("已在系统浏览器中打开授权页面");
+          } catch (err) {
+            notice("无法打开授权页面：" + err.message + "；可点「复制链接」手动打开", true);
+          }
+        } finally {
+          oauthOpenPending = false;
         }
       })();
     });
